@@ -44,19 +44,63 @@ just check
 just test
 ```
 
-Run `just` without arguments to list all available recipes.
+Run `just` without arguments to list all available recipes. With a GTK display,
+run `cargo test --test browser -- --ignored` for the browser round-trip test.
+
+## Folder browser
+
+Run `biv` for the current directory or `biv /path/to/photos` for a folder.
+Opening an image still goes straight to the viewer. Use `biv --list photo.jpg`
+to start in its folder with that file selected.
+
+- **Enter** switches from the viewer to the browser. Use the arrow keys to
+  select a folder or image and **Enter** to open it. Double-click also works.
+- **Backspace** or **Alt+Up** opens the parent and selects the folder you left.
+  **Alt+Left** and **Alt+Right** go back and forward through visited folders.
+  **F5** refreshes the listing and the sidebar.
+- **F6** moves focus between the file list and the Places sidebar. Use the
+  arrows and Enter to open a place. **F9** hides or shows the sidebar.
+- **L** focuses search from either view. In the browser, **Ctrl+F** or **/**
+  works too. Type part of a name, then press Enter to open the selection or
+  Down to move to the results. Search keeps the full image order for paging.
+- Use **List**, **Preview**, or **Tiles** in the toolbar. Opening a folder
+  starts in List. Entering the browser from a local image starts in Preview.
+- **P** shows a large preview beside the list. Drag the divider to resize it.
+  **T** shows thumbnail tiles. Press the same key again to return to List.
+- **Enter** from an opened image returns to the original browser selection,
+  including its search and view mode, even after paging through other images.
+  In standalone BIV, **Escape** also returns from a browser-opened image.
+  In the browser, Escape clears search first, then dismisses the browser.
+  **Q** quits when outside the search field.
+
+The left sidebar provides Home, configured desktop folders, File System,
+mounted devices and Network. Network lists mounted shares with local paths,
+including SMB and NFS mounts. Connect new shares in the desktop file manager.
+BIV follows desktop mount changes and checks the Linux mount table on refresh.
+Opening a place uses the same Back and Forward history as opening a folder.
+
+Listings show folders first, then supported images in filename order.
+Empty folders are navigable. Directory scans run in the background and
+read names and file types only. Preview waits briefly for the selection to
+settle and reuses images in the viewer cache. Tiles load only visible images.
+Both share one background preview worker. Normal viewer preloading starts
+on image open.
+
+The internal `Source` interface separates listing, stable IDs, optional
+thumbnails and viewer keys. Filesystem folders and read-only collections
+share the browser. Sources can supply sidebar sections and destinations
+through `Source::places`. This lets a future Vault source use album IDs
+without exposing filesystem actions. Embedded read-only collections omit
+the sidebar.
 
 ## Desktop integration
-
-Opening a folder starts the searchable list. Press `L` while viewing
-an image to jump to another file by name. A bare `biv` lists the
-current directory. Press Escape to dismiss the list.
 
 IOA Gallery embeds this same GTK viewer. The Rust library exports
 `open_path` for native files and `open_collection` for a read-only
 ordered selection. Supply display names, a starting position and a
 loader callback that returns validated original bytes by position.
-Duplicate basenames are independent. Collections load on demand and
+Duplicate basenames are independent. Collections use a text-only browser so
+searching never requests originals. They load on demand and
 disable prefetch, file deletion, external launch and file editing.
 The caller retains responsibility for content validation and access.
 Escape or the back arrow restores the previous window child.
@@ -83,7 +127,10 @@ Escape or the back arrow restores the previous window child.
   recoverable “Move to Trash” or “Delete Permanently”; the delete action is the default
   button, and an optional checkbox can remember confirmation for the current session
 - Right-click: Open With…, Copy Bitmap, or Copy Filename
-- Escape or Q: quit
+- Enter: browse folders and images
+- L: search by name
+- Escape: return to the browser after opening an image there, or quit a direct file launch
+- Q: quit
 
 Enlargement uses nearest-neighbor filtering so individual pixels remain crisp.
 Fit-to-window and reduction use smooth filtering.

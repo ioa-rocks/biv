@@ -38,14 +38,13 @@ pub fn open_collection(
         .enumerate()
         .map(|(i, name)| key(i, name))
         .collect();
-    build_ui(window, paths, index, Some(Box::new(read)), false);
+    build_ui(window, Start::View(paths, index), Some(Box::new(read)));
     Ok(())
 }
 
 /// Browse a real file or directory with native file actions.
 pub fn open_path(window: &gtk::ApplicationWindow, path: &Path) -> Result<(), String> {
-    let (paths, index) = local_selection(path)?;
-    build_ui(window, paths, index, None, path.is_dir());
+    build_ui(window, local_selection(path, false)?, None);
     Ok(())
 }
 

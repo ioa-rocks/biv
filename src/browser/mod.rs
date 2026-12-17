@@ -1,0 +1,660 @@
+//! In-window, keyboard-first browser. The viewer owns the browser through
+//! the show callback. Widget signals and background work hold weak references.
+mod model;
+mod places;
+mod thumbnails;
+
+use super::*;
+use gtk::gio;
+use model::*;
+use std::rc::Weak;
+
+pub(super) fn images_in(directory: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(Filesystem
+        .list(&directory.to_owned())?
+        .entries
+        .into_iter()
+        .filter(|entry| !entry.folder)
+        .map(|entry| entry.id)
+        .collect())
+}
+
+type Show = Rc<dyn Fn(bool)>;
+
+// Direct file launches pay for the browser only on first use, which may
+// come after paging through several images.
+pub(super) fn launcher(
+    viewer: &Rc<RefCell<Viewer>>,
+    stack: &gtk::Stack,
+    start: Option<(PathBuf, Option<PathBuf>)>,
+) -> Show {
+    let viewer = Rc::downgrade(viewer);
+    let stack = stack.downgrade();
+    let browser = std::cell::OnceCell::new();
+    Rc::new(move |search| {
+        let (Some(viewer), Some(stack)) = (viewer.upgrade(), stack.upgrade()) else {
+            return;
+        };
+        let show = browser.get_or_init(|| {
+            let v = viewer.borrow();
+            if v.collection {
+                Browser::mount(
+                    Collection(v.paths.clone()),
+                    Visit::new(0, Some(v.index)),
+                    &viewer,
+                    &stack,
+                )
+            } else {
+                let (location, selected) = start.clone().unwrap_or_else(|| {
+                    let path = v.current_path();
+                    (path.parent().unwrap().to_owned(), Some(path.to_owned()))
+                });
+                Browser::mount(Filesystem, Visit::new(location, selected), &viewer, &stack)
+            }
+        });
+        show(search);
+    })
+}
+
+struct Browser<S: Source> {
+    source: Arc<S>,
+    sidebar: places::Sidebar<S::Id>,
+    viewer: Weak<RefCell<Viewer>>,
+    stack: glib::WeakRef<gtk::Stack>,
+    history: RefCell<History<S::Id>>,
+    parent: RefCell<Option<S::Id>>,
+    loading: Cell<bool>,
+    rows: gio::ListStore,
+    selection: gtk::SingleSelection,
+    grid: gtk::GridView,
+    scroll: gtk::ScrolledWindow,
+    search: gtk::SearchEntry,
+    title: gtk::Label,
+    status: gtk::Label,
+    back: gtk::Button,
+    forward: gtk::Button,
+    up: gtk::Button,
+    list: gtk::ToggleButton,
+    preview: gtk::ToggleButton,
+    tiles: gtk::ToggleButton,
+    previews: thumbnails::Previews<S::Id>,
+}
+
+fn button(icon: &str, hint: &str) -> gtk::Button {
+    let button = gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(hint)
+        .build();
+    button.add_css_class("flat");
+    button
+}
+
+fn entry<I: 'static>(obj: &glib::Object) -> std::cell::Ref<'_, Entry<I>> {
+    obj.downcast_ref::<glib::BoxedAnyObject>().unwrap().borrow()
+}
+
+impl<S: Source> Browser<S> {
+    fn mount(
+        source: S,
+        initial: Visit<S::Id>,
+        viewer: &Rc<RefCell<Viewer>>,
+        stack: &gtk::Stack,
+    ) -> Show {
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        bar.set_margin_top(8);
+        bar.set_margin_bottom(8);
+        bar.set_margin_start(10);
+        bar.set_margin_end(10);
+        let back = button("go-previous-symbolic", "Back (Alt+Left)");
+        let forward = button("go-next-symbolic", "Forward (Alt+Right)");
+        let up = button("go-up-symbolic", "Parent folder (Backspace)");
+        let title = gtk::Label::builder()
+            .hexpand(true)
+            .xalign(0.)
+            .ellipsize(gtk::pango::EllipsizeMode::Start)
+            .build();
+        title.add_css_class("heading");
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Find by name  (Ctrl+F)")
+            .build();
+        let views = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        views.add_css_class("linked");
+        views.set_visible(S::HAS_THUMBNAILS);
+        let list = gtk::ToggleButton::with_label("List");
+        let preview = gtk::ToggleButton::with_label("Preview");
+        let tiles = gtk::ToggleButton::with_label("Tiles");
+        preview.set_group(Some(&list));
+        tiles.set_group(Some(&list));
+        list.set_tooltip_text(Some("File names only"));
+        preview.set_tooltip_text(Some("Preview the selected image (P)"));
+        tiles.set_tooltip_text(Some("Browse thumbnail tiles (T)"));
+        views.append(&list);
+        views.append(&preview);
+        views.append(&tiles);
+        if S::HAS_THUMBNAILS && !viewer.borrow().paths.is_empty() {
+            preview.set_active(true);
+        } else {
+            list.set_active(true);
+        }
+        let close = button("window-close-symbolic", "Close browser (Esc)");
+        let sidebar = places::Sidebar::new();
+        bar.append(&sidebar.toggle);
+        bar.append(&back);
+        bar.append(&forward);
+        bar.append(&up);
+        bar.append(&title);
+        bar.append(&search);
+        bar.append(&views);
+        bar.append(&close);
+        let rows = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let query = Rc::new(RefCell::new(String::new()));
+        let filter = gtk::CustomFilter::new({
+            let query = query.clone();
+            move |obj| {
+                let q = query.borrow();
+                q.is_empty() || entry::<S::Id>(obj).name.to_lowercase().contains(q.as_str())
+            }
+        });
+        let filtered = gtk::FilterListModel::new(Some(rows.clone()), Some(filter.clone()));
+        let selection = gtk::SingleSelection::new(Some(filtered));
+        let grid = gtk::GridView::builder()
+            .model(&selection)
+            .min_columns(1)
+            .max_columns(1)
+            .build();
+        grid.add_css_class("biv-browser");
+        let scroll = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&grid)
+            .build();
+        let status = gtk::Label::builder()
+            .wrap(true)
+            .margin_top(12)
+            .margin_bottom(12)
+            .build();
+        status.add_css_class("dim-label");
+        body.append(&bar);
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        let previews = thumbnails::Previews::default();
+        let split = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(&scroll)
+            .end_child(&previews.pane)
+            .position(300)
+            .resize_start_child(false)
+            .shrink_start_child(false)
+            .vexpand(true)
+            .build();
+        let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        main.set_hexpand(true);
+        main.append(&status);
+        main.append(&split);
+        let workspace = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        workspace.append(&sidebar.scroll);
+        workspace.append(&main);
+        body.append(&workspace);
+        stack.add_named(&body, Some("browser"));
+
+        let b = Rc::new(Self {
+            source: Arc::new(source),
+            sidebar,
+            viewer: Rc::downgrade(viewer),
+            stack: stack.downgrade(),
+            history: RefCell::new(History::new(initial)),
+            parent: RefCell::new(None),
+            loading: Cell::new(false),
+            rows,
+            selection,
+            grid,
+            scroll,
+            search,
+            title,
+            status,
+            back,
+            forward,
+            up,
+            list,
+            preview,
+            tiles,
+            previews,
+        });
+        b.refresh_places();
+        if !viewer.borrow().collection {
+            b.watch_mounts();
+        }
+        b.set_layout();
+        b.controls(&body, &close);
+        let weak = Rc::downgrade(&b);
+        b.search.connect_changed(move |search| {
+            query.replace(search.text().to_lowercase());
+            filter.changed(gtk::FilterChange::Different);
+            if let Some(b) = weak.upgrade()
+                && !b.loading.get()
+            {
+                b.empty_message();
+                b.scroll_to_selection();
+            }
+        });
+        if S::HAS_THUMBNAILS {
+            b.watch_viewport();
+        }
+
+        Rc::new(move |search| {
+            let Some(stack) = b.stack.upgrade() else {
+                return;
+            };
+            stack.set_visible_child_name("browser");
+            let dirty = b
+                .viewer
+                .upgrade()
+                .is_some_and(|v| v.borrow().browser_dirty.replace(false));
+            if b.title.text().is_empty() {
+                let initial = b.history.borrow().current.clone();
+                b.navigate(Travel::Refresh, initial);
+            } else if dirty {
+                b.navigate(Travel::Refresh, b.snapshot());
+            } else {
+                b.focus_grid();
+            }
+            if search {
+                b.search.grab_focus();
+                b.search.select_region(0, -1);
+            }
+        })
+    }
+
+    fn set_layout(self: &Rc<Self>) {
+        self.previews.pane.set_visible(self.preview.is_active());
+        self.update_preview();
+        let tiles = self.tiles.is_active();
+        self.grid.set_max_columns(if tiles { 32 } else { 1 });
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(move |_, obj| {
+            let row = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            let cell = gtk::Box::new(
+                if tiles {
+                    gtk::Orientation::Vertical
+                } else {
+                    gtk::Orientation::Horizontal
+                },
+                8,
+            );
+            cell.set_margin_top(6);
+            cell.set_margin_bottom(6);
+            cell.set_margin_start(10);
+            cell.set_margin_end(10);
+            let icon = gtk::Image::new();
+            if tiles {
+                icon.set_size_request(thumbnails::EDGE, thumbnails::EDGE);
+            } else {
+                icon.set_pixel_size(20);
+            }
+            let label = gtk::Label::builder()
+                .xalign(if tiles { 0.5 } else { 0. })
+                .hexpand(true)
+                .single_line_mode(true)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .build();
+            cell.append(&icon);
+            cell.append(&label);
+            row.set_child(Some(&cell));
+        });
+        let weak = Rc::downgrade(self);
+        factory.connect_bind(move |_, obj| {
+            let row = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            let cell = row.child().unwrap();
+            let icon = cell.first_child().and_downcast::<gtk::Image>().unwrap();
+            let label = cell.last_child().and_downcast::<gtk::Label>().unwrap();
+            let item = row.item().unwrap();
+            let item = entry::<S::Id>(&item);
+            label.set_text(&item.name);
+            cell.set_tooltip_text(Some(&item.name));
+            if tiles {
+                icon.set_pixel_size(if item.folder { 96 } else { 32 });
+            }
+            icon.set_icon_name(Some(if item.folder && tiles {
+                "folder"
+            } else if item.folder {
+                "folder-symbolic"
+            } else {
+                "image-x-generic-symbolic"
+            }));
+            if tiles
+                && !item.folder
+                && let Some(b) = weak.upgrade()
+            {
+                b.previews
+                    .pending
+                    .borrow_mut()
+                    .insert(icon, item.id.clone());
+                b.schedule_previews();
+            }
+        });
+        if tiles {
+            let weak = Rc::downgrade(self);
+            factory.connect_unbind(move |_, obj| {
+                let row = obj.downcast_ref::<gtk::ListItem>().unwrap();
+                if let Some(b) = weak.upgrade() {
+                    let icon = row
+                        .child()
+                        .unwrap()
+                        .first_child()
+                        .and_downcast::<gtk::Image>()
+                        .unwrap();
+                    b.previews.pending.borrow_mut().remove(&icon);
+                    icon.clear();
+                }
+            });
+        }
+        self.grid.set_factory(Some(&factory));
+        self.focus_grid();
+    }
+
+    fn controls(self: &Rc<Self>, body: &gtk::Box, close: &gtk::Button) {
+        for (button, key) in [
+            (&self.back, gdk::Key::Left),
+            (&self.forward, gdk::Key::Right),
+            (&self.up, gdk::Key::Up),
+        ] {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(b) = weak.upgrade() {
+                    b.travel(key);
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        self.sidebar.toggle.connect_toggled(move |button| {
+            if let Some(b) = weak.upgrade() {
+                b.sidebar.scroll.set_visible(button.is_active());
+                b.focus_grid();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        close.connect_clicked(move |_| {
+            if let Some(b) = weak.upgrade() {
+                b.dismiss();
+            }
+        });
+        for button in [&self.list, &self.preview, &self.tiles] {
+            let weak = Rc::downgrade(self);
+            button.connect_toggled(move |button| {
+                if button.is_active()
+                    && let Some(b) = weak.upgrade()
+                {
+                    b.set_layout();
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        self.grid.connect_activate(move |_, i| {
+            if let Some(b) = weak.upgrade() {
+                b.open(i);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(b) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let typing = b.search.focus_child().is_some() || b.search.has_focus();
+            let alt = state.contains(gdk::ModifierType::ALT_MASK);
+            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            use gdk::Key;
+            match key {
+                Key::F9 if b.sidebar.toggle.is_visible() => {
+                    b.sidebar.toggle.set_active(!b.sidebar.toggle.is_active());
+                }
+                Key::F6 if b.sidebar.toggle.is_visible() => {
+                    if b.sidebar.scroll.focus_child().is_some() {
+                        b.focus_grid();
+                    } else {
+                        b.sidebar.focus();
+                    }
+                }
+                Key::Escape if b.sidebar.scroll.focus_child().is_some() => b.focus_grid(),
+                Key::Escape if typing || !b.search.text().is_empty() => {
+                    b.search.set_text("");
+                    b.focus_grid();
+                }
+                Key::Escape => b.dismiss(),
+                Key::Left | Key::Right | Key::Up if alt => b.travel(key),
+                Key::Up | Key::Down if typing => b.focus_grid(),
+                Key::Return | Key::KP_Enter if typing => b.open(b.selection.selected()),
+                Key::f | Key::F if ctrl => {
+                    b.search.grab_focus();
+                }
+                _ if typing => return glib::Propagation::Proceed,
+                Key::slash | Key::l | Key::L => {
+                    b.search.grab_focus();
+                }
+                Key::BackSpace => b.travel(Key::Up),
+                Key::F5 => {
+                    b.refresh_places();
+                    b.navigate(Travel::Refresh, b.snapshot());
+                }
+                Key::p | Key::P if S::HAS_THUMBNAILS => b.toggle_view(&b.preview),
+                Key::t | Key::T if S::HAS_THUMBNAILS => b.toggle_view(&b.tiles),
+                Key::h | Key::H => {
+                    if let Some(v) = b.viewer.upgrade() {
+                        show_help(&v.borrow().window);
+                    }
+                }
+                Key::q => {
+                    if let Some(v) = b.viewer.upgrade() {
+                        (v.borrow().leave)();
+                    }
+                }
+                Key::f | Key::F => {
+                    if let Some(v) = b.viewer.upgrade() {
+                        v.borrow().toggle_fullscreen();
+                    }
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        body.add_controller(keys);
+    }
+
+    fn toggle_view(&self, button: &gtk::ToggleButton) {
+        if button.is_active() {
+            self.list.set_active(true);
+        } else {
+            button.set_active(true);
+        }
+    }
+
+    fn snapshot(&self) -> Visit<S::Id> {
+        Visit {
+            location: self.history.borrow().current.location.clone(),
+            selected: self
+                .selection
+                .selected_item()
+                .map(|o| entry::<S::Id>(&o).id.clone()),
+            query: self.search.text().into(),
+        }
+    }
+
+    fn travel(self: &Rc<Self>, key: gdk::Key) {
+        let (travel, next) = {
+            let h = self.history.borrow();
+            match key {
+                gdk::Key::Left => (Travel::Back, h.back.last().cloned()),
+                gdk::Key::Right => (Travel::Forward, h.forward.last().cloned()),
+                _ => (
+                    Travel::New,
+                    self.parent
+                        .borrow()
+                        .clone()
+                        .map(|id| Visit::new(id, Some(h.current.location.clone()))),
+                ),
+            }
+        };
+        if let Some(next) = next {
+            self.navigate(travel, next);
+        }
+    }
+
+    fn navigate(self: &Rc<Self>, travel: Travel, next: Visit<S::Id>) {
+        if self.loading.replace(true) {
+            return;
+        }
+        let fallback = match travel {
+            Travel::Refresh if self.selection.selected() != gtk::INVALID_LIST_POSITION => {
+                self.selection.selected()
+            }
+            _ => 0,
+        };
+        let old = self.snapshot();
+        self.history.borrow_mut().current = old;
+        self.update_preview();
+        self.message("Loading…");
+        self.grid.set_sensitive(false);
+        let source = self.source.clone();
+        let location = next.location.clone();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || source.list(&location)).await;
+            let Some(b) = weak.upgrade() else { return };
+            let typing = matches!(travel, Travel::Refresh) && b.search.focus_child().is_some();
+            match result.unwrap_or_else(|_| Err("Could not list this location".into())) {
+                Ok(listing) => {
+                    b.title.set_text(&listing.title);
+                    b.title.set_tooltip_text(Some(&listing.title));
+                    b.up.set_sensitive(listing.parent.is_some());
+                    b.parent.replace(listing.parent);
+                    if !typing {
+                        b.search.set_text(&next.query);
+                    }
+                    let items: Vec<_> = listing
+                        .entries
+                        .into_iter()
+                        .map(glib::BoxedAnyObject::new)
+                        .collect();
+                    b.rows.splice(0, b.rows.n_items(), &items);
+                    let count = b.selection.n_items();
+                    if count > 0 {
+                        let selected = next.selected.as_ref().and_then(|id| {
+                            (0..count)
+                                .find(|&i| entry::<S::Id>(&b.selection.item(i).unwrap()).id == *id)
+                        });
+                        b.selection
+                            .set_selected(selected.unwrap_or_else(|| fallback.min(count - 1)));
+                    }
+                    b.sidebar.highlight(&next.location);
+                    b.history.borrow_mut().commit(travel, next);
+                    b.empty_message();
+                }
+                Err(error) => b.message(&error),
+            }
+            b.back.set_sensitive(!b.history.borrow().back.is_empty());
+            b.forward
+                .set_sensitive(!b.history.borrow().forward.is_empty());
+            b.grid.set_sensitive(true);
+            b.loading.set(false);
+            b.update_preview();
+            if typing {
+                b.scroll_to_selection();
+            } else {
+                b.focus_grid();
+            }
+        });
+    }
+
+    fn message(&self, text: &str) {
+        self.status.set_text(text);
+        self.status.set_visible(!text.is_empty());
+    }
+
+    fn empty_message(&self) {
+        self.message(if self.rows.n_items() == 0 {
+            "No folders or supported images"
+        } else if self.selection.n_items() == 0 {
+            "No matches"
+        } else {
+            ""
+        });
+    }
+
+    fn scroll_to_selection(&self) {
+        if self.selection.selected() != gtk::INVALID_LIST_POSITION {
+            self.grid.scroll_to(
+                self.selection.selected(),
+                gtk::ListScrollFlags::empty(),
+                None,
+            );
+        }
+    }
+
+    fn focus_grid(&self) {
+        self.grid.grab_focus();
+        if self.selection.selected() != gtk::INVALID_LIST_POSITION {
+            self.grid
+                .scroll_to(self.selection.selected(), gtk::ListScrollFlags::FOCUS, None);
+            // A new layout can change the number and height of the columns.
+            // Recheck visibility once GTK has allocated the new cells.
+            let selection = self.selection.clone();
+            let first = Cell::new(true);
+            self.grid.add_tick_callback(move |grid, _| {
+                if first.replace(false) {
+                    return glib::ControlFlow::Continue;
+                }
+                if selection.selected() != gtk::INVALID_LIST_POSITION {
+                    grid.scroll_to(selection.selected(), gtk::ListScrollFlags::empty(), None);
+                }
+                glib::ControlFlow::Break
+            });
+        }
+    }
+
+    fn open(self: &Rc<Self>, position: u32) {
+        if self.loading.get() {
+            return;
+        }
+        let Some(obj) = self.selection.item(position) else {
+            return;
+        };
+        self.selection.set_selected(position);
+        let chosen = entry::<S::Id>(&obj);
+        if chosen.folder {
+            self.navigate(Travel::New, Visit::new(chosen.id.clone(), None));
+            return;
+        }
+        let Some(viewer) = self.viewer.upgrade() else {
+            return;
+        };
+        let mut paths = Vec::new();
+        let mut index = 0;
+        // Filtering locates an image without changing next/previous order.
+        for obj in self.rows.iter::<glib::Object>().flatten() {
+            let row = entry::<S::Id>(&obj);
+            if !row.folder {
+                if row.id == chosen.id {
+                    index = paths.len();
+                }
+                paths.push(self.source.viewer_key(&row.id));
+            }
+        }
+        viewer.borrow_mut().open_selection(paths, index);
+        self.dismiss();
+    }
+
+    fn dismiss(&self) {
+        let Some(viewer) = self.viewer.upgrade() else {
+            return;
+        };
+        let v = viewer.borrow();
+        if v.paths.is_empty() {
+            (v.leave)();
+        } else if let Some(stack) = self.stack.upgrade() {
+            stack.set_visible_child_name("viewer");
+            stack.visible_child().unwrap().grab_focus();
+        }
+    }
+}

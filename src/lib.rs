@@ -1,6 +1,6 @@
 mod collection;
 pub use collection::{open_collection, open_path};
-mod list;
+mod browser;
 use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
@@ -473,6 +473,8 @@ impl FrameCache {
 }
 
 struct Viewer {
+    from_browser: bool,
+    browser_dirty: Cell<bool>,
     collection: bool,
     leave: Rc<dyn Fn()>,
     paths: Vec<PathBuf>,
@@ -541,15 +543,34 @@ impl Viewer {
             self.update_load_status(&frame);
         } else {
             if self.collection {
-                self.canvas.imp().texture.replace(None);
-                self.canvas.queue_resize();
-                self.canvas.queue_draw();
-                self.metadata.set_text("");
-                self.info.set_text("");
+                self.clear_image();
             }
             self.status.set_text("Loading…");
         }
         self.request_prefetch();
+    }
+
+    fn clear_image(&self) {
+        self.canvas.imp().texture.replace(None);
+        self.canvas.queue_resize();
+        self.canvas.queue_draw();
+        self.metadata.set_text("");
+        self.info.set_text("");
+    }
+
+    fn open_selection(&mut self, paths: Vec<PathBuf>, index: usize) {
+        let same_image = self.paths.get(self.index) == Some(&paths[index]);
+        self.paths = paths;
+        self.index = index;
+        self.from_browser = true;
+        if same_image && self.cache.contains(self.current_path()) {
+            self.update_title();
+            return;
+        }
+        self.clear_image();
+        self.direction = 1;
+        self.generation += 1;
+        self.show_or_load();
     }
 
     fn update_title(&self) {
@@ -579,7 +600,11 @@ impl Viewer {
     }
 
     fn update_info(&self) {
-        let Some(frame) = self.cache.frames.get(self.current_path()) else {
+        let Some(frame) = self
+            .paths
+            .get(self.index)
+            .and_then(|p| self.cache.frames.get(p))
+        else {
             return;
         };
         let name = frame
@@ -784,6 +809,7 @@ impl Viewer {
     }
 
     fn forget_current_image(&mut self) {
+        self.browser_dirty.set(true);
         let removed = self.paths.remove(self.index);
         self.cache.remove(&removed);
         if self.paths.is_empty() {
@@ -997,9 +1023,7 @@ pub fn run() -> glib::ExitCode {
     let list = arg.as_deref() == Some(std::ffi::OsStr::new("--list"));
     let file = if list { args.next() } else { arg };
     let path = PathBuf::from(file.unwrap_or_else(|| ".".into()));
-    let show_list = list || path.is_dir();
-    let result = local_selection(&path);
-    let (paths, index) = match result {
+    let start = match local_selection(&path, list) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -1016,7 +1040,7 @@ pub fn run() -> glib::ExitCode {
             .default_width(1200)
             .default_height(800)
             .build();
-        build_ui(&window, paths.clone(), index, None, show_list);
+        build_ui(&window, start.clone(), None);
         window.fullscreen();
         window.present();
     });
@@ -1025,13 +1049,17 @@ pub fn run() -> glib::ExitCode {
     app.run_with_args::<&str>(&[])
 }
 
-fn build_ui(
-    window: &gtk::ApplicationWindow,
-    paths: Vec<PathBuf>,
-    index: usize,
-    reader: Option<collection::Reader>,
-    show_list: bool,
-) {
+#[derive(Clone)]
+enum Start {
+    Browse(PathBuf, Option<PathBuf>),
+    View(Vec<PathBuf>, usize),
+}
+
+fn build_ui(window: &gtk::ApplicationWindow, start: Start, reader: Option<collection::Reader>) {
+    let (paths, index, browse) = match start {
+        Start::Browse(location, selected) => (Vec::new(), 0, Some((location, selected))),
+        Start::View(paths, index) => (paths, index, None),
+    };
     static STYLE: std::sync::Once = std::sync::Once::new();
     STYLE.call_once(|| {
         let css = gtk::CssProvider::new();
@@ -1043,6 +1071,25 @@ fn build_ui(
         button.delete-confirm:focus {
             color: white;
             background: #7f1d1d;
+        }
+        .biv-places {
+            background-color: alpha(currentColor, 0.035);
+            border-right: 1px solid alpha(currentColor, 0.13);
+        }
+        .biv-places button {
+            padding: 7px 12px;
+            border-radius: 7px;
+        }
+        .biv-places button.current {
+            background-color: alpha(@theme_selected_bg_color, 0.20);
+        }
+        .biv-preview {
+            background-color: #191a1d;
+            color: #f1f1f1;
+        }
+        gridview.biv-browser > child box {
+            margin: 0;
+            border-spacing: 0;
         }
         .edit-panel {
             background: rgba(24, 24, 24, 0.96);
@@ -1192,8 +1239,11 @@ fn build_ui(
     }
     overlay.set_hexpand(true);
     content.set_focusable(true);
-    window.set_child(Some(&content));
-    content.grab_focus();
+    let stack = gtk::Stack::new();
+    stack.set_hhomogeneous(false);
+    stack.set_vhomogeneous(false);
+    stack.add_named(&content, Some("viewer"));
+    window.set_child(Some(&stack));
 
     let (loader_tx, loader_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
@@ -1210,6 +1260,8 @@ fn build_ui(
 
     let viewer = Rc::new(RefCell::new(Viewer {
         collection,
+        from_browser: false,
+        browser_dirty: Cell::new(false),
         leave,
         paths,
         index,
@@ -1297,6 +1349,8 @@ fn build_ui(
         }
     });
 
+    let show_browser = browse.is_some();
+    let show = browser::launcher(&viewer, &stack, browse);
     let space_held = Rc::new(Cell::new(false));
     let space_dragged = Rc::new(Cell::new(false));
     let keys = gtk::EventControllerKey::new();
@@ -1305,6 +1359,7 @@ fn build_ui(
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
         let viewer = Rc::downgrade(&viewer);
+        let show = show.clone();
 
         let space_held = space_held.clone();
         let space_dragged = space_dragged.clone();
@@ -1350,7 +1405,14 @@ fn build_ui(
                 gdk::Key::e | gdk::Key::E => viewer.borrow().toggle_edit(),
                 gdk::Key::p | gdk::Key::P => viewer.borrow().toggle_metadata(),
                 gdk::Key::h | gdk::Key::H => show_help(&viewer.borrow().window),
-                gdk::Key::l | gdk::Key::L => list::show(&viewer),
+                gdk::Key::Return | gdk::Key::KP_Enter
+                    if viewer.borrow().edit_panel.reveals_child() =>
+                {
+                    return glib::Propagation::Proceed;
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter => show(false),
+                gdk::Key::l | gdk::Key::L => show(true),
+                gdk::Key::Escape if !embedded && viewer.borrow().from_browser => show(false),
                 gdk::Key::Delete if collection => {
                     viewer.borrow().status.set_text("Read-only collection")
                 }
@@ -1468,27 +1530,29 @@ fn build_ui(
         let viewer = viewer.clone();
         let content = content.downgrade();
         move || {
-            if content.upgrade().is_none_or(|c| c.root().is_none()) {
+            let Some(content) = content.upgrade().filter(|c| c.root().is_some()) else {
                 let _ = viewer.borrow().loader_tx.send(LoaderCommand::Stop);
                 return glib::ControlFlow::Break;
-            }
+            };
             while let Ok(event) = event_rx.try_recv() {
                 viewer.borrow_mut().accept(event);
             }
-            viewer.borrow().advance_animation();
+            if content.is_mapped() {
+                viewer.borrow().advance_animation();
+            }
             glib::ControlFlow::Continue
         }
     });
 
-    viewer.borrow_mut().show_or_load();
-
-    if show_list {
-        let viewer = viewer.clone();
-        glib::idle_add_local_once(move || list::show(&viewer));
+    if show_browser {
+        show(false);
+    } else {
+        content.grab_focus();
+        viewer.borrow_mut().show_or_load();
     }
 
     // Debug aid: BIV_DEBUG_PRINT=1 opens the print dialog shortly after startup.
-    if env::var("BIV_DEBUG_PRINT").is_ok() {
+    if !show_browser && env::var("BIV_DEBUG_PRINT").is_ok() {
         let viewer = viewer.clone();
         glib::timeout_add_local_once(Duration::from_millis(1500), move || {
             viewer.borrow().print();
@@ -1511,7 +1575,11 @@ fn show_help(parent: &gtk::ApplicationWindow) {
         ("Toggle metadata", "P"),
         ("Print", "Ctrl+P"),
         ("Delete", "Delete"),
-        ("Search the current images", "L"),
+        ("Browse / open selection", "Enter"),
+        ("Search by name", "L or Ctrl+F in browser"),
+        ("Parent / history", "Backspace / Alt+Left, Alt+Right"),
+        ("Browser preview / tiles", "P / T"),
+        ("Focus / toggle places", "F6 / F9"),
         ("Open this help", "H"),
         ("Back or quit", "Q or Escape"),
     ];
@@ -1703,6 +1771,7 @@ fn request_save_copy(viewer: Rc<RefCell<Viewer>>) {
             .expect("could not start export worker");
         glib::timeout_add_local(Duration::from_millis(30), move || match rx.try_recv() {
             Ok(Ok(path)) => {
+                viewer.borrow().browser_dirty.set(true);
                 viewer
                     .borrow()
                     .status
@@ -2672,16 +2741,21 @@ fn perform_delete(viewer: Rc<RefCell<Viewer>>, path: PathBuf, mode: DeleteMode) 
     }
 }
 
+fn init_vips() -> Result<(), String> {
+    // VipsApp::drop shuts down libvips globally, including concurrent loaders.
+    static VIPS: std::sync::OnceLock<Result<VipsApp, String>> = std::sync::OnceLock::new();
+    VIPS.get_or_init(|| VipsApp::new("better-image-view", false).map_err(|e| e.to_string()))
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
+}
+
 fn loader_loop(
     rx: mpsc::Receiver<LoaderCommand>,
     tx: mpsc::Sender<LoaderEvent>,
     mut reader: Option<collection::Reader>,
 ) {
-    // VipsApp::drop shuts down libvips globally, including concurrent loaders.
-    static VIPS: std::sync::OnceLock<Result<VipsApp, String>> = std::sync::OnceLock::new();
-    if let Err(error) =
-        VIPS.get_or_init(|| VipsApp::new("better-image-view", false).map_err(|e| e.to_string()))
-    {
+    if let Err(error) = init_vips() {
         eprintln!("could not initialize libvips: {error}");
         return;
     }
@@ -3073,16 +3147,7 @@ fn decode_raw_thumbnail(
     )
 }
 
-fn finish_frame(
-    thumbnail: VipsImage,
-    path: &Path,
-    source_width: i32,
-    source_height: i32,
-    source_dpi: Option<f64>,
-    file_type: String,
-    metadata: String,
-    encoded: Arc<[u8]>,
-) -> Result<DecodedFrame, String> {
+fn rgba_pixels(thumbnail: VipsImage) -> Result<(i32, i32, Vec<u8>), String> {
     let srgb =
         ops::colourspace(&thumbnail, ops::Interpretation::Srgb).map_err(|e| e.to_string())?;
     let rgba = ensure_rgba(srgb)?;
@@ -3098,6 +3163,21 @@ fn finish_frame(
             stride * height as usize
         ));
     }
+    Ok((width, height, pixels))
+}
+
+fn finish_frame(
+    thumbnail: VipsImage,
+    path: &Path,
+    source_width: i32,
+    source_height: i32,
+    source_dpi: Option<f64>,
+    file_type: String,
+    metadata: String,
+    encoded: Arc<[u8]>,
+) -> Result<DecodedFrame, String> {
+    let (width, height, pixels) = rgba_pixels(thumbnail)?;
+    let stride = width as usize * 4;
     Ok(DecodedFrame {
         path: path.to_path_buf(),
         width,
@@ -3217,19 +3297,22 @@ fn ensure_rgba(image: VipsImage) -> Result<VipsImage, String> {
     }
 }
 
-fn local_selection(path: &Path) -> Result<(Vec<PathBuf>, usize), String> {
+fn local_selection(path: &Path, list: bool) -> Result<Start, String> {
     let path = path
         .canonicalize()
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     if path.is_dir() {
-        return images_in(&path).map(|paths| (paths, 0));
+        return Ok(Start::Browse(path, None));
+    }
+    if list && path.is_file() && is_supported_image(&path) {
+        return Ok(Start::Browse(path.parent().unwrap().to_owned(), Some(path)));
     }
     let paths = sibling_images(&path)?;
     let index = paths
         .iter()
         .position(|p| p == &path)
         .ok_or("initial image disappeared while scanning its directory")?;
-    Ok((paths, index))
+    Ok(Start::View(paths, index))
 }
 
 fn sibling_images(initial_path: &Path) -> Result<Vec<PathBuf>, String> {
@@ -3239,22 +3322,7 @@ fn sibling_images(initial_path: &Path) -> Result<Vec<PathBuf>, String> {
     let parent = initial_path
         .parent()
         .ok_or_else(|| "image has no parent directory".to_string())?;
-    images_in(parent)
-}
-
-fn images_in(parent: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut paths: Vec<PathBuf> = parent
-        .read_dir()
-        .map_err(|error| format!("cannot read {}: {error}", parent.display()))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && is_supported_image(path))
-        .collect();
-    paths.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
-    if paths.is_empty() {
-        return Err(format!("no supported images in {}", parent.display()));
-    }
-    Ok(paths)
+    browser::images_in(parent)
 }
 
 fn is_supported_image(path: &Path) -> bool {
