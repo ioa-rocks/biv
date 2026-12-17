@@ -1,3 +1,6 @@
+mod collection;
+pub use collection::{open_collection, open_path};
+mod list;
 use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
@@ -138,7 +141,13 @@ mod canvas_imp {
         type ParentType = gtk::Widget;
     }
 
-    impl ObjectImpl for ImageCanvas {}
+    impl ObjectImpl for ImageCanvas {
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent()
+            }
+        }
+    }
 
     impl WidgetImpl for ImageCanvas {
         fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
@@ -464,6 +473,8 @@ impl FrameCache {
 }
 
 struct Viewer {
+    collection: bool,
+    leave: Rc<dyn Fn()>,
     paths: Vec<PathBuf>,
     index: usize,
     direction: i32,
@@ -529,6 +540,13 @@ impl Viewer {
             self.present_frame(&frame);
             self.update_load_status(&frame);
         } else {
+            if self.collection {
+                self.canvas.imp().texture.replace(None);
+                self.canvas.queue_resize();
+                self.canvas.queue_draw();
+                self.metadata.set_text("");
+                self.info.set_text("");
+            }
             self.status.set_text("Loading…");
         }
         self.request_prefetch();
@@ -650,6 +668,11 @@ impl Viewer {
     }
 
     fn toggle_edit(&self) {
+        if self.collection {
+            self.status
+                .set_text("Save a copy from Gallery to edit this photo");
+            return;
+        }
         if self
             .cache
             .frames
@@ -764,7 +787,7 @@ impl Viewer {
         let removed = self.paths.remove(self.index);
         self.cache.remove(&removed);
         if self.paths.is_empty() {
-            self.window.close();
+            (self.leave)();
             return;
         }
         self.index = self.index.min(self.paths.len() - 1);
@@ -789,7 +812,7 @@ impl Viewer {
         if !self.cache.contains(self.current_path()) {
             requested.push(self.current_path().to_path_buf());
         }
-        let offsets: &[i32] = if self.full_resolution.get() {
+        let offsets: &[i32] = if self.collection || self.full_resolution.get() {
             &[]
         } else if self.direction >= 0 {
             &[1, 2, -1]
@@ -958,7 +981,7 @@ fn texture_for_rotation(frame: &DecodedFrame, rotation: u8) -> gdk::MemoryTextur
     )
 }
 
-fn main() -> glib::ExitCode {
+pub fn run() -> glib::ExitCode {
     // GTK's Vulkan renderer repeatedly reports VK_SUBOPTIMAL_KHR when replacing
     // image textures on some Linux graphics stacks. Prefer OpenGL for this viewer,
     // while preserving an explicit renderer choice made by the caller.
@@ -969,44 +992,51 @@ fn main() -> glib::ExitCode {
         }
     }
 
-    let Some(initial_path) = env::args_os().nth(1).map(PathBuf::from) else {
-        eprintln!("usage: biv IMAGE");
-        return glib::ExitCode::FAILURE;
-    };
-
-    let initial_path = match initial_path.canonicalize() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("cannot open {}: {error}", initial_path.display());
+    let mut args = env::args_os().skip(1);
+    let arg = args.next();
+    let list = arg.as_deref() == Some(std::ffi::OsStr::new("--list"));
+    let file = if list { args.next() } else { arg };
+    let path = PathBuf::from(file.unwrap_or_else(|| ".".into()));
+    let show_list = list || path.is_dir();
+    let result = local_selection(&path);
+    let (paths, index) = match result {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
             return glib::ExitCode::FAILURE;
         }
     };
-
-    let paths = match sibling_images(&initial_path) {
-        Ok(paths) => paths,
-        Err(error) => {
-            eprintln!("{error}");
-            return glib::ExitCode::FAILURE;
-        }
-    };
-    let Some(index) = paths.iter().position(|path| path == &initial_path) else {
-        eprintln!("initial image disappeared while scanning its directory");
-        return glib::ExitCode::FAILURE;
-    };
-
-    let app = gtk::Application::builder().application_id(APP_ID).build();
+    let app = gtk::Application::builder()
+        .application_id(APP_ID)
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
     app.connect_activate(move |app| {
-        build_ui(app, paths.clone(), index);
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .default_width(1200)
+            .default_height(800)
+            .build();
+        build_ui(&window, paths.clone(), index, None, show_list);
+        window.fullscreen();
+        window.present();
     });
     // The image argument is handled above. Do not pass it to GApplication again:
     // without HANDLES_OPEN, GTK interprets it as a file-open request and aborts.
     app.run_with_args::<&str>(&[])
 }
 
-fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
-    let css = gtk::CssProvider::new();
-    css.load_from_string(
-        "
+fn build_ui(
+    window: &gtk::ApplicationWindow,
+    paths: Vec<PathBuf>,
+    index: usize,
+    reader: Option<collection::Reader>,
+    show_list: bool,
+) {
+    static STYLE: std::sync::Once = std::sync::Once::new();
+    STYLE.call_once(|| {
+        let css = gtk::CssProvider::new();
+        css.load_from_string(
+            "
         button.delete-confirm,
         button.delete-confirm:hover,
         button.delete-confirm:active,
@@ -1018,13 +1048,13 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
             background: rgba(24, 24, 24, 0.96);
         }
         ",
-    );
-    gtk::style_context_add_provider_for_display(
-        &gdk::Display::default().expect("GTK display should be available"),
-        &css,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
-
+        );
+        gtk::style_context_add_provider_for_display(
+            &gdk::Display::default().expect("GTK display should be available"),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    });
     let canvas = ImageCanvas::new();
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
@@ -1125,18 +1155,51 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
     content.append(&overlay);
     content.append(&metadata_panel);
 
-    let window = gtk::ApplicationWindow::builder()
-        .application(app)
-        .default_width(1200)
-        .default_height(800)
-        .child(&content)
-        .build();
+    let collection = reader.is_some();
+    let previous = window.child();
+    let embedded = previous.is_some();
+    let leave: Rc<dyn Fn()> = {
+        let weak = window.downgrade();
+        let old_title = window.title();
+        let fullscreen = window.is_fullscreen();
+        Rc::new(move || {
+            let Some(window) = weak.upgrade() else { return };
+            if let Some(previous) = &previous {
+                window.set_title(old_title.as_deref());
+                if !fullscreen {
+                    window.unfullscreen()
+                }
+                window.set_child(Some(previous));
+            } else {
+                window.close()
+            }
+        })
+    };
+    if embedded {
+        let back = gtk::Button::builder()
+            .icon_name("go-previous-symbolic")
+            .tooltip_text("Back (Esc)")
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Start)
+            .margin_top(12)
+            .margin_start(12)
+            .build();
+        back.add_css_class("osd");
+        info.set_margin_top(60);
+        let leave = leave.clone();
+        back.connect_clicked(move |_| leave());
+        overlay.add_overlay(&back);
+    }
+    overlay.set_hexpand(true);
+    content.set_focusable(true);
+    window.set_child(Some(&content));
+    content.grab_focus();
 
     let (loader_tx, loader_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
     thread::Builder::new()
         .name("image-loader".into())
-        .spawn(move || loader_loop(loader_rx, event_tx))
+        .spawn(move || loader_loop(loader_rx, event_tx, reader))
         .expect("could not start image loader");
 
     let cache_mb = env::var("BETTER_IMAGE_VIEW_CACHE_MB")
@@ -1146,6 +1209,8 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
         .unwrap_or(DEFAULT_CACHE_MB);
 
     let viewer = Rc::new(RefCell::new(Viewer {
+        collection,
+        leave,
         paths,
         index,
         direction: 1,
@@ -1169,26 +1234,49 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
     }));
     for property in ["width", "height"] {
         canvas.connect_notify_local(Some(property), {
-            let viewer = viewer.clone();
-            move |_, _| viewer.borrow().update_info()
+            let viewer = Rc::downgrade(&viewer);
+            move |_, _| {
+                let Some(viewer) = viewer.upgrade() else {
+                    return;
+                };
+                viewer.borrow().update_info()
+            }
         });
     }
     install_context_menu(viewer.clone());
     rotate_left.connect_clicked({
-        let viewer = viewer.clone();
-        move |_| viewer.borrow().rotate_edit(-1)
+        let viewer = Rc::downgrade(&viewer);
+        move |_| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
+            viewer.borrow().rotate_edit(-1)
+        }
     });
     rotate_right.connect_clicked({
-        let viewer = viewer.clone();
-        move |_| viewer.borrow().rotate_edit(1)
+        let viewer = Rc::downgrade(&viewer);
+        move |_| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
+            viewer.borrow().rotate_edit(1)
+        }
     });
     reset_edits.connect_clicked({
-        let viewer = viewer.clone();
-        move |_| viewer.borrow().reset_edits()
+        let viewer = Rc::downgrade(&viewer);
+        move |_| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
+            viewer.borrow().reset_edits()
+        }
     });
     viewer.borrow().resize_edge.connect_value_changed({
-        let viewer = viewer.clone();
+        let viewer = Rc::downgrade(&viewer);
         move |_| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
             // set_value() emits this signal synchronously. Loading a frame also
             // sets the value while Viewer is mutably borrowed, so skip this
             // redundant callback in that case; accept() updates the label after.
@@ -1200,8 +1288,13 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
         }
     });
     save_copy.connect_clicked({
-        let viewer = viewer.clone();
-        move |_| request_save_copy(viewer.clone())
+        let viewer = Rc::downgrade(&viewer);
+        move |_| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
+            request_save_copy(viewer.clone())
+        }
     });
 
     let space_held = Rc::new(Cell::new(false));
@@ -1211,11 +1304,14 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
     // it can act as the primary-button drag modifier.
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
-        let viewer = viewer.clone();
-        let app = app.clone();
+        let viewer = Rc::downgrade(&viewer);
+
         let space_held = space_held.clone();
         let space_dragged = space_dragged.clone();
         move |_, key, _, state| {
+            let Some(viewer) = viewer.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
             let control = state.contains(gdk::ModifierType::CONTROL_MASK);
             match key {
                 gdk::Key::p | gdk::Key::P if control => viewer.borrow().print(),
@@ -1254,24 +1350,31 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
                 gdk::Key::e | gdk::Key::E => viewer.borrow().toggle_edit(),
                 gdk::Key::p | gdk::Key::P => viewer.borrow().toggle_metadata(),
                 gdk::Key::h | gdk::Key::H => show_help(&viewer.borrow().window),
+                gdk::Key::l | gdk::Key::L => list::show(&viewer),
+                gdk::Key::Delete if collection => {
+                    viewer.borrow().status.set_text("Read-only collection")
+                }
                 gdk::Key::Delete => request_delete(viewer.clone()),
-                gdk::Key::Escape | gdk::Key::q => app.quit(),
+                gdk::Key::Escape | gdk::Key::q => (viewer.borrow().leave)(),
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
         }
     });
     keys.connect_key_released({
-        let viewer = viewer.clone();
+        let viewer = Rc::downgrade(&viewer);
         let space_held = space_held.clone();
         let space_dragged = space_dragged.clone();
         move |_, key, _, _| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
             if key == gdk::Key::space && space_held.replace(false) && !space_dragged.get() {
                 viewer.borrow_mut().move_by(1);
             }
         }
     });
-    window.add_controller(keys);
+    content.add_controller(keys);
 
     let drag = gtk::GestureDrag::new();
     drag.set_button(0);
@@ -1279,12 +1382,15 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
     let drag_start_x = Rc::new(Cell::new(0.0));
     let drag_start_y = Rc::new(Cell::new(0.0));
     drag.connect_drag_begin({
-        let viewer = viewer.clone();
+        let viewer = Rc::downgrade(&viewer);
         let space_held = space_held.clone();
         let drag_active = drag_active.clone();
         let drag_start_x = drag_start_x.clone();
         let drag_start_y = drag_start_y.clone();
         move |gesture, _, _| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
             let allowed = gesture.current_button() == gdk::BUTTON_MIDDLE
                 || (gesture.current_button() == gdk::BUTTON_PRIMARY && space_held.get());
             drag_active.set(allowed);
@@ -1298,13 +1404,16 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
         }
     });
     drag.connect_drag_update({
-        let viewer = viewer.clone();
+        let viewer = Rc::downgrade(&viewer);
         let space_held = space_held.clone();
         let space_dragged = space_dragged.clone();
         let drag_active = drag_active.clone();
         let drag_start_x = drag_start_x.clone();
         let drag_start_y = drag_start_y.clone();
         move |_, offset_x, offset_y| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
             if !drag_active.get() {
                 return;
             }
@@ -1331,9 +1440,12 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
     let scroll_accumulator = Rc::new(Cell::new(0.0_f64));
     let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     scroll.connect_scroll({
-        let viewer = viewer.clone();
+        let viewer = Rc::downgrade(&viewer);
         let accumulator = scroll_accumulator.clone();
         move |_, _, dy| {
+            let Some(viewer) = viewer.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
             if !wheel_navigates_images(viewer.borrow().canvas.is_zoomed()) {
                 accumulator.set(0.0);
                 return glib::Propagation::Stop;
@@ -1350,11 +1462,16 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
             glib::Propagation::Stop
         }
     });
-    window.add_controller(scroll);
+    content.add_controller(scroll);
 
     glib::timeout_add_local(Duration::from_millis(16), {
         let viewer = viewer.clone();
+        let content = content.downgrade();
         move || {
+            if content.upgrade().is_none_or(|c| c.root().is_none()) {
+                let _ = viewer.borrow().loader_tx.send(LoaderCommand::Stop);
+                return glib::ControlFlow::Break;
+            }
             while let Ok(event) = event_rx.try_recv() {
                 viewer.borrow_mut().accept(event);
             }
@@ -1363,18 +1480,12 @@ fn build_ui(app: &gtk::Application, paths: Vec<PathBuf>, index: usize) {
         }
     });
 
-    window.connect_close_request({
-        let viewer = viewer.clone();
-        move |_| {
-            viewer.borrow().playback.replace(None);
-            let _ = viewer.borrow().loader_tx.send(LoaderCommand::Stop);
-            glib::Propagation::Proceed
-        }
-    });
-
     viewer.borrow_mut().show_or_load();
-    window.fullscreen();
-    window.present();
+
+    if show_list {
+        let viewer = viewer.clone();
+        glib::idle_add_local_once(move || list::show(&viewer));
+    }
 
     // Debug aid: BIV_DEBUG_PRINT=1 opens the print dialog shortly after startup.
     if env::var("BIV_DEBUG_PRINT").is_ok() {
@@ -1400,8 +1511,9 @@ fn show_help(parent: &gtk::ApplicationWindow) {
         ("Toggle metadata", "P"),
         ("Print", "Ctrl+P"),
         ("Delete", "Delete"),
+        ("Search the current images", "L"),
         ("Open this help", "H"),
-        ("Quit", "Q or Escape"),
+        ("Back or quit", "Q or Escape"),
     ];
 
     let grid = gtk::Grid::builder()
@@ -1461,7 +1573,9 @@ fn install_context_menu(viewer: Rc<RefCell<Viewer>>) {
     menu.set_margin_bottom(6);
     menu.set_margin_start(6);
     menu.set_margin_end(6);
-    menu.append(&open_with);
+    if !viewer.borrow().collection {
+        menu.append(&open_with);
+    }
     menu.append(&copy_bitmap);
     menu.append(&copy_filename);
     let popover = gtk::Popover::builder()
@@ -1472,25 +1586,43 @@ fn install_context_menu(viewer: Rc<RefCell<Viewer>>) {
     popover.set_parent(&canvas);
 
     open_with.connect_clicked({
-        let viewer = viewer.clone();
-        let popover = popover.clone();
+        let viewer = Rc::downgrade(&viewer);
+        let popover = popover.downgrade();
         move |_| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
+            let Some(popover) = popover.upgrade() else {
+                return;
+            };
             popover.popdown();
             viewer.borrow().open_with();
         }
     });
     copy_bitmap.connect_clicked({
-        let viewer = viewer.clone();
-        let popover = popover.clone();
+        let viewer = Rc::downgrade(&viewer);
+        let popover = popover.downgrade();
         move |_| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
+            let Some(popover) = popover.upgrade() else {
+                return;
+            };
             viewer.borrow().copy_bitmap();
             popover.popdown();
         }
     });
     copy_filename.connect_clicked({
-        let viewer = viewer.clone();
-        let popover = popover.clone();
+        let viewer = Rc::downgrade(&viewer);
+        let popover = popover.downgrade();
         move |_| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
+            let Some(popover) = popover.upgrade() else {
+                return;
+            };
             viewer.borrow().copy_filename();
             popover.popdown();
         }
@@ -1506,6 +1638,9 @@ fn install_context_menu(viewer: Rc<RefCell<Viewer>>) {
 }
 
 fn request_save_copy(viewer: Rc<RefCell<Viewer>>) {
+    if viewer.borrow().collection {
+        return;
+    }
     let (source, rotation, maximum_edge, window) = {
         let viewer = viewer.borrow();
         if viewer
@@ -2537,15 +2672,19 @@ fn perform_delete(viewer: Rc<RefCell<Viewer>>, path: PathBuf, mode: DeleteMode) 
     }
 }
 
-fn loader_loop(rx: mpsc::Receiver<LoaderCommand>, tx: mpsc::Sender<LoaderEvent>) {
-    let _vips = match VipsApp::new("better-image-view", false) {
-        Ok(app) => app,
-        Err(error) => {
-            eprintln!("could not initialize libvips: {error}");
-            return;
-        }
-    };
-
+fn loader_loop(
+    rx: mpsc::Receiver<LoaderCommand>,
+    tx: mpsc::Sender<LoaderEvent>,
+    mut reader: Option<collection::Reader>,
+) {
+    // VipsApp::drop shuts down libvips globally, including concurrent loaders.
+    static VIPS: std::sync::OnceLock<Result<VipsApp, String>> = std::sync::OnceLock::new();
+    if let Err(error) =
+        VIPS.get_or_init(|| VipsApp::new("better-image-view", false).map_err(|e| e.to_string()))
+    {
+        eprintln!("could not initialize libvips: {error}");
+        return;
+    }
     let mut pending = None;
     loop {
         let command = match pending.take() {
@@ -2620,7 +2759,13 @@ fn loader_loop(rx: mpsc::Receiver<LoaderCommand>, tx: mpsc::Sender<LoaderEvent>)
                     LoaderCommand::Stop => return,
                 }
             }
-            match decode_image(&path, full_resolution) {
+            let decoded = if let Some(read) = reader.as_mut() {
+                collection::fetch(read, &path)
+                    .and_then(|bytes| decode_image_bytes(&path, bytes, full_resolution))
+            } else {
+                decode_image(&path, full_resolution)
+            };
+            match decoded {
                 Ok(frame) => {
                     if tx.send(LoaderEvent::Loaded { generation, frame }).is_err() {
                         return;
@@ -2638,6 +2783,7 @@ fn loader_loop(rx: mpsc::Receiver<LoaderCommand>, tx: mpsc::Sender<LoaderEvent>)
     }
 }
 
+#[cfg(test)]
 fn decode_thumbnail(path: &Path) -> Result<DecodedFrame, String> {
     decode_image(path, false)
 }
@@ -2703,6 +2849,7 @@ fn decode_image_bytes(
         &file_type,
         raw_source.get_width(),
         raw_source.get_height(),
+        encoded.len(),
     );
     // Only timed images are animations: multipage TIFF/HEIF remain still images.
     let delays = if raw_source.get_n_pages() > 1 {
@@ -2888,7 +3035,14 @@ fn decode_raw_thumbnail(
         .and_then(|value| value.to_str())
         .map(|value| value.to_ascii_uppercase())
         .unwrap_or_else(|| "Unknown".to_string());
-    let mut metadata = describe_metadata(path, &source, &file_type, preview_width, preview_height);
+    let mut metadata = describe_metadata(
+        path,
+        &source,
+        &file_type,
+        preview_width,
+        preview_height,
+        encoded.len(),
+    );
     if !info.exif.is_empty() {
         metadata.push_str("\n\nEXIF");
         for (label, value) in &info.exif {
@@ -2981,6 +3135,7 @@ fn describe_metadata(
     file_type: &str,
     width: i32,
     height: i32,
+    size: usize,
 ) -> String {
     let mut lines = vec![
         format!(
@@ -2993,9 +3148,7 @@ fn describe_metadata(
         format!("Dimensions: {width} × {height}"),
         format!("Bands: {}", image.get_bands()),
     ];
-    if let Ok(file) = std::fs::metadata(path) {
-        lines.push(format!("File size: {}", human_size(file.len())));
-    }
+    lines.push(format!("File size: {}", human_size(size as u64)));
     lines.push(format!(
         "Resolution: {:.2} × {:.2} px/mm",
         image.get_xres(),
@@ -3064,6 +3217,21 @@ fn ensure_rgba(image: VipsImage) -> Result<VipsImage, String> {
     }
 }
 
+fn local_selection(path: &Path) -> Result<(Vec<PathBuf>, usize), String> {
+    let path = path
+        .canonicalize()
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    if path.is_dir() {
+        return images_in(&path).map(|paths| (paths, 0));
+    }
+    let paths = sibling_images(&path)?;
+    let index = paths
+        .iter()
+        .position(|p| p == &path)
+        .ok_or("initial image disappeared while scanning its directory")?;
+    Ok((paths, index))
+}
+
 fn sibling_images(initial_path: &Path) -> Result<Vec<PathBuf>, String> {
     if !initial_path.is_file() {
         return Err(format!("not a file: {}", initial_path.display()));
@@ -3071,6 +3239,10 @@ fn sibling_images(initial_path: &Path) -> Result<Vec<PathBuf>, String> {
     let parent = initial_path
         .parent()
         .ok_or_else(|| "image has no parent directory".to_string())?;
+    images_in(parent)
+}
+
+fn images_in(parent: &Path) -> Result<Vec<PathBuf>, String> {
     let mut paths: Vec<PathBuf> = parent
         .read_dir()
         .map_err(|error| format!("cannot read {}: {error}", parent.display()))?

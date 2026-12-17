@@ -30,6 +30,7 @@ Build and run:
 ```bash
 cargo build --release
 target/release/biv /path/to/image.jpg
+target/release/biv --list /path/to/photos
 ```
 
 If [`just`](https://just.systems/) is installed, the project also provides short,
@@ -45,7 +46,22 @@ just test
 
 Run `just` without arguments to list all available recipes.
 
-Keys and controls:
+## Desktop integration
+
+Opening a folder starts the searchable list. Press `L` while viewing
+an image to jump to another file by name. A bare `biv` lists the
+current directory. Press Escape to dismiss the list.
+
+IOA Gallery embeds this same GTK viewer. The Rust library exports
+`open_path` for native files and `open_collection` for a read-only
+ordered selection. Supply display names, a starting position and a
+loader callback that returns validated original bytes by position.
+Duplicate basenames are independent. Collections load on demand and
+disable prefetch, file deletion, external launch and file editing.
+The caller retains responsibility for content validation and access.
+Escape or the back arrow restores the previous window child.
+
+## Keys and controls
 
 - Page Down, Space, or mouse wheel down at default zoom: next image
 - Page Up, Backspace, or mouse wheel up at default zoom: previous image
