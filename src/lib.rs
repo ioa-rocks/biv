@@ -552,7 +552,8 @@ impl Viewer {
 
     fn clear_image(&self) {
         self.canvas.imp().texture.replace(None);
-        self.canvas.queue_resize();
+        // Don't pan the previous image while the new selection is loading.
+        self.canvas.zoom_fit();
         self.canvas.queue_draw();
         self.metadata.set_text("");
         self.info.set_text("");
@@ -1353,23 +1354,26 @@ fn build_ui(window: &gtk::ApplicationWindow, start: Start, reader: Option<collec
     let show = browser::launcher(&viewer, &stack, browse);
     let space_held = Rc::new(Cell::new(false));
     let space_dragged = Rc::new(Cell::new(false));
-    let keys = gtk::EventControllerKey::new();
-    // Capture Space before GtkScrolledWindow handles it as a scrolling key so
-    // it can act as the primary-button drag modifier.
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed({
-        let viewer = Rc::downgrade(&viewer);
-        let show = show.clone();
 
+    // A GTK page switch can leave the window without a focused child. Capture
+    // paging at the window so the first key still works in that state. Keep
+    // commands such as Delete scoped to the focused viewer below.
+    let navigation = gtk::EventControllerKey::new();
+    navigation.set_name(Some("biv-navigation"));
+    navigation.set_propagation_phase(gtk::PropagationPhase::Capture);
+    navigation.connect_key_pressed({
+        let viewer = Rc::downgrade(&viewer);
+        let content = content.downgrade();
         let space_held = space_held.clone();
         let space_dragged = space_dragged.clone();
-        move |_, key, _, state| {
+        move |_, key, _, _| {
+            let Some(content) = content.upgrade().filter(|page| page.is_mapped()) else {
+                return glib::Propagation::Proceed;
+            };
             let Some(viewer) = viewer.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            let control = state.contains(gdk::ModifierType::CONTROL_MASK);
             match key {
-                gdk::Key::p | gdk::Key::P if control => viewer.borrow().print(),
                 gdk::Key::space => {
                     if !space_held.replace(true) {
                         space_dragged.set(false);
@@ -1396,6 +1400,52 @@ fn build_ui(window: &gtk::ApplicationWindow, start: Start, reader: Option<collec
                     let last = viewer.borrow().paths.len() - 1;
                     viewer.borrow_mut().move_to(last);
                 }
+                _ => return glib::Propagation::Proceed,
+            }
+            if content.focus_child().is_none() && !content.has_focus() {
+                content.grab_focus();
+            }
+            glib::Propagation::Stop
+        }
+    });
+    navigation.connect_key_released({
+        let viewer = Rc::downgrade(&viewer);
+        let space_held = space_held.clone();
+        let space_dragged = space_dragged.clone();
+        move |_, key, _, _| {
+            let Some(viewer) = viewer.upgrade() else {
+                return;
+            };
+            if key == gdk::Key::space && space_held.replace(false) && !space_dragged.get() {
+                viewer.borrow_mut().move_by(1);
+            }
+        }
+    });
+    content.connect_unmap({
+        let space_held = space_held.clone();
+        move |_| space_held.set(false)
+    });
+    window.add_controller(navigation.clone());
+    stack.connect_root_notify(move |stack| {
+        if stack.root().is_none()
+            && let Some(window) = navigation.widget()
+        {
+            window.remove_controller(&navigation);
+        }
+    });
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let viewer = Rc::downgrade(&viewer);
+        let show = show.clone();
+        move |_, key, _, state| {
+            let Some(viewer) = viewer.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let control = state.contains(gdk::ModifierType::CONTROL_MASK);
+            match key {
+                gdk::Key::p | gdk::Key::P if control => viewer.borrow().print(),
                 gdk::Key::plus | gdk::Key::KP_Add | gdk::Key::equal => viewer.borrow().zoom_in(),
                 gdk::Key::minus | gdk::Key::KP_Subtract => viewer.borrow().zoom_out(),
                 gdk::Key::_0 | gdk::Key::KP_0 => viewer.borrow().zoom_fit(),
@@ -1421,19 +1471,6 @@ fn build_ui(window: &gtk::ApplicationWindow, start: Start, reader: Option<collec
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
-        }
-    });
-    keys.connect_key_released({
-        let viewer = Rc::downgrade(&viewer);
-        let space_held = space_held.clone();
-        let space_dragged = space_dragged.clone();
-        move |_, key, _, _| {
-            let Some(viewer) = viewer.upgrade() else {
-                return;
-            };
-            if key == gdk::Key::space && space_held.replace(false) && !space_dragged.get() {
-                viewer.borrow_mut().move_by(1);
-            }
         }
     });
     content.add_controller(keys);

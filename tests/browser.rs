@@ -14,16 +14,38 @@ fn wait_until(mut done: impl FnMut() -> bool) {
     }
 }
 
+fn navigation(window: &gtk::ApplicationWindow) -> Option<gtk::EventControllerKey> {
+    window
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .flatten()
+        .filter_map(|c| c.downcast::<gtk::EventControllerKey>().ok())
+        .find(|c| c.name().as_deref() == Some("biv-navigation"))
+}
+
 fn key(stack: &gtk::Stack, key: gdk::Key, modifiers: gdk::ModifierType) {
-    let controller = stack
-        .visible_child()
-        .unwrap()
+    let window = stack
+        .root()
+        .and_downcast::<gtk::ApplicationWindow>()
+        .unwrap();
+    let args: &[&dyn glib::value::ToValue] = &[&key, &0u32, &modifiers];
+    if let Some(nav) = navigation(&window)
+        && nav.emit_by_name::<bool>("key-pressed", args)
+    {
+        return;
+    }
+    let child = stack.visible_child().unwrap();
+    assert!(
+        child.has_focus() || child.focus_child().is_some(),
+        "{key:?} cannot reach the focused page"
+    );
+    let controller = child
         .observe_controllers()
         .iter::<glib::Object>()
         .flatten()
         .find_map(|c| c.downcast::<gtk::EventControllerKey>().ok())
         .unwrap();
-    assert!(controller.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &modifiers]));
+    assert!(controller.emit_by_name::<bool>("key-pressed", args));
 }
 
 fn workspace(stack: &gtk::Stack) -> gtk::Widget {
@@ -151,20 +173,48 @@ fn folder_and_collection_round_trips() {
     key(&stack, Key::Escape, plain);
     key(&stack, Key::Escape, plain);
     assert_eq!(window.child().unwrap(), original);
+    assert!(navigation(&window).is_none());
 
-    // An image launch offers Preview on Enter and returns to the same selection.
-    open_path(&window, &subdir.join("a.jpg")).unwrap();
+    // Start with only one image, then switch to a different folder in Preview.
+    // Its middle image has the same basename as the original.
+    std::fs::copy("test/flower.jpg", dir.join("b.jpg")).unwrap();
+    open_path(&window, &dir.join("b.jpg")).unwrap();
+    assert!(window.title().unwrap().ends_with("1 / 1"));
     let stack = window.child().and_downcast::<gtk::Stack>().unwrap();
     key(&stack, Key::Return, plain);
     let picture = preview(&stack);
     wait_until(|| picture.paintable().is_some());
     assert!(picture.is_mapped());
+    let grid = grid_view(&stack);
+    let rows = grid.model().and_downcast::<gtk::SingleSelection>().unwrap();
+    grid.emit_by_name::<()>("activate", &[&0u32]);
+    wait_until(|| rows.n_items() == 3);
+    grid.emit_by_name::<()>("activate", &[&1u32]);
+    let viewer = stack.child_by_name("viewer").unwrap();
+    assert_eq!(stack.visible_child().unwrap(), viewer);
+    assert!(viewer.has_focus() || viewer.focus_child().is_some());
+    assert!(window.title().unwrap().ends_with("2 / 3"));
+    // Each key should work as the first key after a focus-losing switch.
+    for (paging_key, name) in [
+        (Key::Page_Down, "c.jpg"),
+        (Key::Left, "b.jpg"),
+        (Key::Page_Up, "a.jpg"),
+        (Key::Right, "b.jpg"),
+    ] {
+        gtk::prelude::GtkWindowExt::set_focus(&window, gtk::Widget::NONE);
+        key(&stack, paging_key, plain);
+        assert!(window.title().unwrap().starts_with(name));
+        assert!(viewer.has_focus() || viewer.focus_child().is_some());
+    }
+    key(&stack, Key::Return, plain);
+    assert_eq!(rows.selected(), 1);
     key(&stack, Key::p, plain);
     assert!(!picture.is_mapped());
     assert!(picture.paintable().is_none());
     key(&stack, Key::Escape, plain);
     key(&stack, Key::Escape, plain);
     assert_eq!(window.child().unwrap(), original);
+    assert!(navigation(&window).is_none());
     std::fs::remove_dir_all(dir).unwrap();
 
     let (tx, rx) = mpsc::channel();
@@ -193,5 +243,6 @@ fn folder_and_collection_round_trips() {
     key(&stack, Key::Escape, plain);
     key(&stack, Key::Escape, plain);
     assert_eq!(window.child().unwrap(), original);
+    assert!(navigation(&window).is_none());
     window.close();
 }
