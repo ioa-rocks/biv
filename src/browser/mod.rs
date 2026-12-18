@@ -1,5 +1,6 @@
 //! In-window, keyboard-first browser. The viewer owns the browser through
 //! the show callback. Widget signals and background work hold weak references.
+mod header;
 mod model;
 mod places;
 mod thumbnails;
@@ -69,8 +70,12 @@ struct Browser<S: Source> {
     grid: gtk::GridView,
     scroll: gtk::ScrolledWindow,
     search: gtk::SearchEntry,
+    search_bar: gtk::SearchBar,
+    trail: gtk::Box,
     title: gtk::Label,
     status: gtk::Label,
+    empty: gtk::Box,
+    empty_label: gtk::Label,
     back: gtk::Button,
     forward: gtk::Button,
     up: gtk::Button,
@@ -83,6 +88,7 @@ struct Browser<S: Source> {
 fn button(icon: &str, hint: &str) -> gtk::Button {
     let button = gtk::Button::builder()
         .icon_name(icon)
+        .focus_on_click(false)
         .tooltip_text(hint)
         .build();
     button.add_css_class("flat");
@@ -101,29 +107,51 @@ impl<S: Source> Browser<S> {
         stack: &gtk::Stack,
     ) -> Show {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        bar.set_margin_top(8);
-        bar.set_margin_bottom(8);
-        bar.set_margin_start(10);
-        bar.set_margin_end(10);
+        let bar = header::Header::new();
+        let trail = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        trail.add_css_class("biv-trail");
         let back = button("go-previous-symbolic", "Back (Alt+Left)");
         let forward = button("go-next-symbolic", "Forward (Alt+Right)");
         let up = button("go-up-symbolic", "Parent folder (Backspace)");
         let title = gtk::Label::builder()
-            .hexpand(true)
-            .xalign(0.)
-            .ellipsize(gtk::pango::EllipsizeMode::Start)
+            .max_width_chars(24)
+            .margin_start(6)
+            .margin_end(6)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .build();
         title.add_css_class("heading");
+        bar.center.append(&trail);
+        bar.center.append(&title);
+        // Keep the current folder legible when there is only room for one name.
+        viewer
+            .borrow()
+            .window
+            .bind_property("default-width", &trail, "visible")
+            .transform_to(|_, width: i32| Some(width >= 850 || width <= 0))
+            .sync_create()
+            .build();
         let search = gtk::SearchEntry::builder()
-            .placeholder_text("Find by name  (Ctrl+F)")
+            .placeholder_text("Find by name")
+            .width_chars(28)
+            .build();
+        let search_bar = gtk::SearchBar::builder().child(&search).build();
+        search_bar.connect_entry(&search);
+        let find = gtk::ToggleButton::builder()
+            .icon_name("system-search-symbolic")
+            .tooltip_text("Find by name (Ctrl+F)")
+            .build();
+        find.add_css_class("flat");
+        find.bind_property("active", &search_bar, "search-mode-enabled")
+            .bidirectional()
+            .sync_create()
             .build();
         let views = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         views.add_css_class("linked");
         views.set_visible(S::HAS_THUMBNAILS);
-        let list = gtk::ToggleButton::with_label("List");
-        let preview = gtk::ToggleButton::with_label("Preview");
-        let tiles = gtk::ToggleButton::with_label("Tiles");
+        let view = |icon: &str| gtk::ToggleButton::builder().icon_name(icon).build();
+        let list = view("view-list-symbolic");
+        let preview = view("sidebar-show-right-symbolic");
+        let tiles = view("view-grid-symbolic");
         preview.set_group(Some(&list));
         tiles.set_group(Some(&list));
         list.set_tooltip_text(Some("File names only"));
@@ -139,14 +167,19 @@ impl<S: Source> Browser<S> {
         }
         let close = button("window-close-symbolic", "Close browser (Esc)");
         let sidebar = places::Sidebar::new();
-        bar.append(&sidebar.toggle);
-        bar.append(&back);
-        bar.append(&forward);
-        bar.append(&up);
-        bar.append(&title);
-        bar.append(&search);
-        bar.append(&views);
-        bar.append(&close);
+        // Keep keyboard navigation in the browser after toolbar clicks.
+        for control in [&sidebar.toggle, &find, &list, &preview, &tiles] {
+            control.set_focus_on_click(false);
+        }
+        bar.start.append(&sidebar.toggle);
+        bar.start.append(&back);
+        bar.start.append(&forward);
+        bar.start.append(&up);
+        bar.end.append(&find);
+        bar.end.append(&views);
+        bar.end.append(&close);
+        bar.install(&body, &viewer.borrow().window);
+        body.append(&search_bar);
         let rows = gio::ListStore::new::<glib::BoxedAnyObject>();
         let query = Rc::new(RefCell::new(String::new()));
         let filter = gtk::CustomFilter::new({
@@ -175,13 +208,27 @@ impl<S: Source> Browser<S> {
             .margin_bottom(12)
             .build();
         status.add_css_class("dim-label");
-        body.append(&bar);
-        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
+        let empty = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        empty.set_valign(gtk::Align::Center);
+        empty.set_halign(gtk::Align::Center);
+        empty.set_can_target(false);
+        empty.set_visible(false);
+        let icon = gtk::Image::from_icon_name("folder-pictures-symbolic");
+        icon.set_pixel_size(54);
+        icon.add_css_class("dim-label");
+        let empty_label = gtk::Label::new(None);
+        empty_label.add_css_class("heading");
+        empty_label.set_wrap(true);
+        empty.append(&icon);
+        empty.append(&empty_label);
+        let files = gtk::Overlay::new();
+        files.set_child(Some(&scroll));
+        files.add_overlay(&empty);
         let previews = thumbnails::Previews::default();
         let split = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .start_child(&scroll)
+            .start_child(&files)
             .end_child(&previews.pane)
             .position(300)
             .resize_start_child(false)
@@ -211,8 +258,12 @@ impl<S: Source> Browser<S> {
             grid,
             scroll,
             search,
+            search_bar,
+            trail,
             title,
             status,
+            empty,
+            empty_label,
             back,
             forward,
             up,
@@ -227,6 +278,15 @@ impl<S: Source> Browser<S> {
         }
         b.set_layout();
         b.controls(&body, &close);
+        let weak = Rc::downgrade(&b);
+        b.search_bar.connect_search_mode_enabled_notify(move |bar| {
+            if !bar.is_search_mode()
+                && let Some(b) = weak.upgrade()
+                && !b.loading.get()
+            {
+                b.focus_grid();
+            }
+        });
         let weak = Rc::downgrade(&b);
         b.search.connect_changed(move |search| {
             query.replace(search.text().to_lowercase());
@@ -246,6 +306,16 @@ impl<S: Source> Browser<S> {
             let Some(stack) = b.stack.upgrade() else {
                 return;
             };
+            if let Some(viewer) = b.viewer.upgrade() {
+                let v = viewer.borrow();
+                if !v.paths.is_empty() {
+                    close.set_icon_name("image-x-generic-symbolic");
+                    close.set_tooltip_text(Some("Return to image (Esc)"));
+                } else if v.window.titlebar().is_some() {
+                    close.set_label("Library");
+                    close.set_tooltip_text(Some("Return to library (Esc)"));
+                }
+            }
             stack.set_visible_child_name("browser");
             let dirty = b
                 .viewer
@@ -260,10 +330,15 @@ impl<S: Source> Browser<S> {
                 b.focus_grid();
             }
             if search {
-                b.search.grab_focus();
-                b.search.select_region(0, -1);
+                b.find();
             }
         })
+    }
+
+    fn find(&self) {
+        self.search_bar.set_search_mode(true);
+        self.search.grab_focus();
+        self.search.select_region(0, -1);
     }
 
     fn set_layout(self: &Rc<Self>) {
@@ -290,7 +365,7 @@ impl<S: Source> Browser<S> {
             if tiles {
                 icon.set_size_request(thumbnails::EDGE, thumbnails::EDGE);
             } else {
-                icon.set_pixel_size(20);
+                icon.set_pixel_size(22);
             }
             let label = gtk::Label::builder()
                 .xalign(if tiles { 0.5 } else { 0. })
@@ -315,10 +390,8 @@ impl<S: Source> Browser<S> {
             if tiles {
                 icon.set_pixel_size(if item.folder { 96 } else { 32 });
             }
-            icon.set_icon_name(Some(if item.folder && tiles {
+            icon.set_icon_name(Some(if item.folder {
                 "folder"
-            } else if item.folder {
-                "folder-symbolic"
             } else {
                 "image-x-generic-symbolic"
             }));
@@ -418,7 +491,8 @@ impl<S: Source> Browser<S> {
                     }
                 }
                 Key::Escape if b.sidebar.scroll.focus_child().is_some() => b.focus_grid(),
-                Key::Escape if typing || !b.search.text().is_empty() => {
+                Key::Escape if b.search_bar.is_search_mode() => {
+                    b.search_bar.set_search_mode(false);
                     b.search.set_text("");
                     b.focus_grid();
                 }
@@ -427,11 +501,11 @@ impl<S: Source> Browser<S> {
                 Key::Up | Key::Down if typing => b.focus_grid(),
                 Key::Return | Key::KP_Enter if typing => b.open(b.selection.selected()),
                 Key::f | Key::F if ctrl => {
-                    b.search.grab_focus();
+                    b.find();
                 }
                 _ if typing => return glib::Propagation::Proceed,
                 Key::slash | Key::l | Key::L => {
-                    b.search.grab_focus();
+                    b.find();
                 }
                 Key::BackSpace => b.travel(Key::Up),
                 Key::F5 => {
@@ -525,11 +599,11 @@ impl<S: Source> Browser<S> {
             let typing = matches!(travel, Travel::Refresh) && b.search.focus_child().is_some();
             match result.unwrap_or_else(|_| Err("Could not list this location".into())) {
                 Ok(listing) => {
-                    b.title.set_text(&listing.title);
-                    b.title.set_tooltip_text(Some(&listing.title));
+                    b.location(&next.location, &listing.title);
                     b.up.set_sensitive(listing.parent.is_some());
                     b.parent.replace(listing.parent);
                     if !typing {
+                        b.search_bar.set_search_mode(!next.query.is_empty());
                         b.search.set_text(&next.query);
                     }
                     let items: Vec<_> = listing
@@ -568,18 +642,21 @@ impl<S: Source> Browser<S> {
     }
 
     fn message(&self, text: &str) {
+        self.empty.set_visible(false);
         self.status.set_text(text);
         self.status.set_visible(!text.is_empty());
     }
 
     fn empty_message(&self) {
-        self.message(if self.rows.n_items() == 0 {
-            "No folders or supported images"
-        } else if self.selection.n_items() == 0 {
-            "No matches"
-        } else {
-            ""
-        });
+        self.message("");
+        if self.selection.n_items() == 0 {
+            self.empty_label.set_text(if self.rows.n_items() == 0 {
+                "No folders or supported images"
+            } else {
+                "No matching names"
+            });
+            self.empty.set_visible(true);
+        }
     }
 
     fn scroll_to_selection(&self) {

@@ -65,19 +65,16 @@ pub(super) fn filesystem() -> Vec<Section<PathBuf>> {
     vec![
         Section {
             title: "Places",
-            icon: "folder-symbolic",
             places: shortcuts,
             empty: "",
         },
         Section {
             title: "Devices",
-            icon: "drive-harddisk-symbolic",
             places: devices,
             empty: "",
         },
         Section {
             title: "Network",
-            icon: "network-workgroup-symbolic",
             places: network,
             empty: "No mounted shares. Mount a share in Files, then press F5.",
         },
@@ -143,7 +140,7 @@ impl<I: Eq> Sidebar<I> {
             .build();
         toggle.add_css_class("flat");
         let scroll = gtk::ScrolledWindow::builder()
-            .width_request(190)
+            .width_request(218)
             .hexpand(false)
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -230,15 +227,15 @@ impl<S: Source> Browser<S> {
             return;
         }
         let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
-        body.set_margin_top(16);
+        body.set_margin_top(12);
         body.set_margin_bottom(12);
         body.set_margin_start(8);
         body.set_margin_end(8);
         let mut buttons = Vec::new();
         let old = sidebar.groups.take();
         for group in sections {
-            let header = label(group.icon, group.title);
-            header.add_css_class("heading");
+            let header = gtk::Label::new(Some(group.title));
+            header.add_css_class("biv-section");
             let items = gtk::Box::new(gtk::Orientation::Vertical, 2);
             items.set_margin_top(6);
             let section = gtk::Expander::builder()

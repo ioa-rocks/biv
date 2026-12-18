@@ -1077,16 +1077,35 @@ fn build_ui(window: &gtk::ApplicationWindow, start: Start, reader: Option<collec
             background-color: alpha(currentColor, 0.035);
             border-right: 1px solid alpha(currentColor, 0.13);
         }
+        .biv-places .biv-section {
+            font-size: 0.9em;
+            font-weight: bold;
+            opacity: 0.7;
+            margin-left: 4px;
+        }
         .biv-places button {
             padding: 7px 12px;
-            border-radius: 7px;
+            border-radius: 8px;
+            font-weight: normal;
         }
         .biv-places button.current {
-            background-color: alpha(@theme_selected_bg_color, 0.20);
+            background-color: alpha(currentColor, 0.10);
+        }
+        .biv-places button.current:hover {
+            background-color: alpha(currentColor, 0.15);
+        }
+        gridview.biv-browser {
+            padding: 8px;
+        }
+        gridview.biv-browser > child {
+            border-radius: 8px;
+        }
+        .biv-trail button {
+            font-weight: normal;
+            padding: 4px 8px;
         }
         .biv-preview {
-            background-color: #191a1d;
-            color: #f1f1f1;
+            background-color: alpha(currentColor, 0.03);
         }
         gridview.biv-browser > child box {
             margin: 0;

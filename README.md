@@ -73,6 +73,12 @@ to start in its folder with that file selected.
   In the browser, Escape clears search first, then dismisses the browser.
   **Q** quits when outside the search field.
 
+The header provides navigation, clickable parent folders, search and view
+switches. Narrow windows keep the current name and the parent button.
+Hover over the name to see the full path. When embedded, the folder
+browser uses an available GTK header bar and restores it when leaving.
+In fullscreen or with a custom title the controls stay in the page.
+
 The left sidebar provides Home, configured desktop folders, File System,
 mounted devices and Network. Network lists mounted shares with local paths,
 including SMB and NFS mounts. Connect new shares in the desktop file manager.

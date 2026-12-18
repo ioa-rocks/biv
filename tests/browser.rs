@@ -68,6 +68,9 @@ fn split(stack: &gtk::Stack) -> gtk::Paned {
 fn grid_view(stack: &gtk::Stack) -> gtk::GridView {
     split(stack)
         .start_child()
+        .and_downcast::<gtk::Overlay>()
+        .unwrap()
+        .child()
         .and_downcast::<gtk::ScrolledWindow>()
         .unwrap()
         .child()
@@ -112,9 +115,11 @@ fn folder_and_collection_round_trips() {
     let alt = gdk::ModifierType::ALT_MASK;
     gtk::init().unwrap();
     let window = gtk::ApplicationWindow::builder()
-        .default_width(800)
+        .default_width(900)
         .default_height(500)
         .build();
+    let header = gtk::HeaderBar::new();
+    window.set_titlebar(Some(&header));
     let original = gtk::Label::new(Some("Gallery"));
     window.set_child(Some(&original));
     window.present();
@@ -131,7 +136,35 @@ fn folder_and_collection_round_trips() {
     let grid = grid_view(&stack);
     let rows = grid.model().and_downcast::<gtk::SingleSelection>().unwrap();
     wait_until(|| rows.n_items() == 1);
+    assert!(header.title_widget().is_some());
     grid.emit_by_name::<()>("activate", &[&0u32]);
+    wait_until(|| rows.n_items() == 3);
+    let trail = header.title_widget().unwrap().first_child().unwrap();
+    let parent = trail
+        .last_child()
+        .unwrap()
+        .prev_sibling()
+        .and_downcast::<gtk::Button>()
+        .unwrap();
+    parent.emit_clicked();
+    wait_until(|| rows.n_items() == 1);
+    key(&stack, Key::Left, alt);
+    wait_until(|| rows.n_items() == 3);
+    let page = stack.visible_child().unwrap();
+    let search = page
+        .first_child()
+        .unwrap()
+        .next_sibling()
+        .and_downcast::<gtk::SearchBar>()
+        .unwrap();
+    assert!(!search.is_search_mode());
+    key(&stack, Key::f, gdk::ModifierType::CONTROL_MASK);
+    assert!(search.is_search_mode());
+    let entry = search.child().and_downcast::<gtk::SearchEntry>().unwrap();
+    entry.set_text("c.jpg");
+    wait_until(|| rows.n_items() == 1);
+    key(&stack, Key::Escape, plain);
+    assert!(!search.is_search_mode());
     wait_until(|| rows.n_items() == 3);
     rows.set_selected(1);
     key(&stack, Key::Left, alt);
@@ -163,6 +196,7 @@ fn folder_and_collection_round_trips() {
     assert!(!picture.is_mapped());
     wait_until(|| has_thumbnail(grid.upcast_ref()));
     grid.emit_by_name::<()>("activate", &[&1u32]);
+    assert!(header.title_widget().is_none());
     assert!(window.title().unwrap().starts_with("b.jpg"));
     key(&stack, Key::Right, plain);
     assert!(window.title().unwrap().starts_with("c.jpg"));
@@ -172,6 +206,7 @@ fn folder_and_collection_round_trips() {
     assert!(grid.max_columns() > 1);
     key(&stack, Key::Escape, plain);
     key(&stack, Key::Escape, plain);
+    assert!(header.title_widget().is_none());
     assert_eq!(window.child().unwrap(), original);
     assert!(navigation(&window).is_none());
 
@@ -213,10 +248,14 @@ fn folder_and_collection_round_trips() {
     assert!(picture.paintable().is_none());
     key(&stack, Key::Escape, plain);
     key(&stack, Key::Escape, plain);
+    assert!(header.title_widget().is_none());
     assert_eq!(window.child().unwrap(), original);
     assert!(navigation(&window).is_none());
     std::fs::remove_dir_all(dir).unwrap();
 
+    // A host with its own title widget keeps it throughout the session.
+    let custom = gtk::Label::new(Some("My other app"));
+    header.set_title_widget(Some(&custom));
     let (tx, rx) = mpsc::channel();
     open_collection(
         &window,
@@ -242,6 +281,7 @@ fn folder_and_collection_round_trips() {
     assert!(rx.try_recv().is_err());
     key(&stack, Key::Escape, plain);
     key(&stack, Key::Escape, plain);
+    assert_eq!(header.title_widget().unwrap(), custom);
     assert_eq!(window.child().unwrap(), original);
     assert!(navigation(&window).is_none());
     window.close();

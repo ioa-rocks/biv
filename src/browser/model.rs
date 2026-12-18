@@ -11,6 +11,10 @@ pub(super) trait Source: Send + Sync + 'static {
         Vec::new()
     }
 
+    fn breadcrumbs(&self, _: &Self::Id) -> Vec<(Self::Id, String)> {
+        Vec::new()
+    }
+
     fn list(&self, location: &Self::Id) -> Result<Listing<Self::Id>, String>;
 
     // Bridge to the viewer's cache/loader protocol. For a collection this is
@@ -25,7 +29,6 @@ pub(super) trait Source: Send + Sync + 'static {
 
 pub(super) struct Section<I> {
     pub title: &'static str,
-    pub icon: &'static str,
     pub places: Vec<Place<I>>,
     pub empty: &'static str,
 }
@@ -60,6 +63,25 @@ impl Source for Filesystem {
     const HAS_THUMBNAILS: bool = true;
     fn thumbnail(&self, image: &PathBuf, edge: i32) -> Result<super::thumbnails::Pixels, String> {
         super::thumbnails::file_preview(image, edge)
+    }
+
+    fn breadcrumbs(&self, location: &PathBuf) -> Vec<(PathBuf, String)> {
+        // No filesystem calls here. The folder might be on a sleeping NAS.
+        let home = gtk::glib::home_dir();
+        let mut trail = Vec::new();
+        for path in location.ancestors().take(3) {
+            if path == home {
+                trail.push((home, "Home".into()));
+                break;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "File System".into());
+            trail.push((path.to_owned(), name));
+        }
+        trail.reverse();
+        trail
     }
 
     fn list(&self, location: &PathBuf) -> Result<Listing<PathBuf>, String> {
