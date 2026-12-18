@@ -284,5 +284,55 @@ fn folder_and_collection_round_trips() {
     assert_eq!(header.title_widget().unwrap(), custom);
     assert_eq!(window.child().unwrap(), original);
     assert!(navigation(&window).is_none());
+
+    // A tree uses provider indices, including after filtering by metadata.
+    use better_image_view::{BrowserPanel, ImageTree, TreeItem, browse_tree};
+    use std::{path::Path, rc::Rc, sync::Arc};
+    struct Photos(mpsc::Sender<usize>);
+    impl ImageTree for Photos {
+        fn title(&self) -> &str {
+            "Photos"
+        }
+        fn list(&self, _: &Path) -> Result<Vec<TreeItem>, String> {
+            Ok(vec![
+                TreeItem::Folder("next".into()),
+                TreeItem::Image {
+                    index: 42,
+                    name: "flower.jpg".into(),
+                    keywords: vec!["Blossom".into()],
+                },
+            ])
+        }
+        fn read(&self, index: usize) -> Result<Vec<u8>, String> {
+            self.0.send(index).unwrap();
+            Ok(include_bytes!("../test/flower.jpg").to_vec())
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let panel = BrowserPanel {
+        widget: gtk::Box::new(gtk::Orientation::Vertical, 0),
+        on_folder: Rc::new(|path| assert_eq!(path, Path::new("Tokyo"))),
+    };
+    browse_tree(&window, Arc::new(Photos(tx)), Path::new("Tokyo"), panel);
+    let stack = window.child().and_downcast::<gtk::Stack>().unwrap();
+    let grid = grid_view(&stack);
+    let rows = grid.model().unwrap();
+    wait_until(|| rows.n_items() == 2);
+    key(&stack, Key::f, gdk::ModifierType::CONTROL_MASK);
+    let search = stack
+        .visible_child()
+        .unwrap()
+        .first_child()
+        .unwrap()
+        .next_sibling()
+        .and_downcast::<gtk::SearchBar>()
+        .unwrap();
+    let entry = search.child().and_downcast::<gtk::SearchEntry>().unwrap();
+    entry.set_text("blossom");
+    wait_until(|| rows.n_items() == 1);
+    assert!(rx.try_recv().is_err());
+    grid.emit_by_name::<()>("activate", &[&0u32]);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), 42);
+    assert!(window.title().unwrap().starts_with("flower.jpg"));
     window.close();
 }

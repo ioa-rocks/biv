@@ -219,11 +219,12 @@ impl<S: Source> Browser<S> {
     pub(super) fn refresh_places(self: &Rc<Self>) {
         let sections = self.source.places();
         let sidebar = &self.sidebar;
-        sidebar.toggle.set_visible(!sections.is_empty());
+        let visible = !sections.is_empty() || self.panel.is_some();
+        sidebar.toggle.set_visible(visible);
         sidebar
             .scroll
-            .set_visible(!sections.is_empty() && sidebar.toggle.is_active());
-        if sections.is_empty() {
+            .set_visible(visible && sidebar.toggle.is_active());
+        if !visible {
             return;
         }
         let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
@@ -231,6 +232,12 @@ impl<S: Source> Browser<S> {
         body.set_margin_bottom(12);
         body.set_margin_start(8);
         body.set_margin_end(8);
+        if let Some(panel) = &self.panel {
+            if let Some(old) = panel.widget.parent().and_downcast::<gtk::Box>() {
+                old.remove(&panel.widget);
+            }
+            body.append(&panel.widget);
+        }
         let mut buttons = Vec::new();
         let old = sidebar.groups.take();
         for group in sections {

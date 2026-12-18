@@ -11,6 +11,10 @@ pub(super) trait Source: Send + Sync + 'static {
         Vec::new()
     }
 
+    fn folder<'a>(&self, _: &'a Self::Id) -> Option<&'a Path> {
+        None
+    }
+
     fn breadcrumbs(&self, _: &Self::Id) -> Vec<(Self::Id, String)> {
         Vec::new()
     }
@@ -21,6 +25,7 @@ pub(super) trait Source: Send + Sync + 'static {
     // an opaque cache key, never a path to open on the local filesystem.
     fn viewer_key(&self, image: &Self::Id) -> PathBuf;
 
+    const SEARCH_HINT: &'static str = "Find by name";
     const HAS_THUMBNAILS: bool = false;
     fn thumbnail(&self, _: &Self::Id, _: i32) -> Result<super::thumbnails::Pixels, String> {
         Err("No thumbnail provider".into())
@@ -49,12 +54,17 @@ pub(super) struct Entry<I> {
     pub id: I,
     pub name: String,
     pub folder: bool,
+    pub keywords: Vec<String>,
 }
 
 pub(super) struct Filesystem;
 
 impl Source for Filesystem {
     type Id = PathBuf;
+
+    fn folder<'a>(&self, path: &'a PathBuf) -> Option<&'a Path> {
+        Some(path)
+    }
 
     fn places(&self) -> Vec<Section<PathBuf>> {
         super::places::filesystem()
@@ -105,6 +115,7 @@ impl Source for Filesystem {
                 entries.push(Entry {
                     name: item.file_name().to_string_lossy().into_owned(),
                     id: path,
+                    keywords: Vec::new(),
                     folder: kind.is_dir(),
                 });
             }
@@ -142,6 +153,7 @@ impl Source for Collection {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned(),
+                    keywords: Vec::new(),
                     folder: false,
                 })
                 .collect(),

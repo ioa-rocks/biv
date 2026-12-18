@@ -4,6 +4,7 @@ mod header;
 mod model;
 mod places;
 mod thumbnails;
+pub(crate) mod tree;
 
 use super::*;
 use gtk::gio;
@@ -28,6 +29,7 @@ pub(super) fn launcher(
     viewer: &Rc<RefCell<Viewer>>,
     stack: &gtk::Stack,
     start: Option<(PathBuf, Option<PathBuf>)>,
+    options: tree::Options,
 ) -> Show {
     let viewer = Rc::downgrade(viewer);
     let stack = stack.downgrade();
@@ -38,19 +40,34 @@ pub(super) fn launcher(
         };
         let show = browser.get_or_init(|| {
             let v = viewer.borrow();
-            if v.collection {
+            if let Some(tree) = &options.tree {
+                Browser::mount(
+                    tree::Tree(tree.clone()),
+                    Visit::new(start.as_ref().unwrap().0.clone(), None),
+                    &viewer,
+                    &stack,
+                    options.panel.clone(),
+                )
+            } else if v.collection {
                 Browser::mount(
                     Collection(v.paths.clone()),
                     Visit::new(0, Some(v.index)),
                     &viewer,
                     &stack,
+                    None,
                 )
             } else {
                 let (location, selected) = start.clone().unwrap_or_else(|| {
                     let path = v.current_path();
                     (path.parent().unwrap().to_owned(), Some(path.to_owned()))
                 });
-                Browser::mount(Filesystem, Visit::new(location, selected), &viewer, &stack)
+                Browser::mount(
+                    Filesystem,
+                    Visit::new(location, selected),
+                    &viewer,
+                    &stack,
+                    options.panel.clone(),
+                )
             }
         });
         show(search);
@@ -60,6 +77,7 @@ pub(super) fn launcher(
 struct Browser<S: Source> {
     source: Arc<S>,
     sidebar: places::Sidebar<S::Id>,
+    panel: Option<BrowserPanel>,
     viewer: Weak<RefCell<Viewer>>,
     stack: glib::WeakRef<gtk::Stack>,
     history: RefCell<History<S::Id>>,
@@ -105,6 +123,7 @@ impl<S: Source> Browser<S> {
         initial: Visit<S::Id>,
         viewer: &Rc<RefCell<Viewer>>,
         stack: &gtk::Stack,
+        panel: Option<BrowserPanel>,
     ) -> Show {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let bar = header::Header::new();
@@ -131,14 +150,14 @@ impl<S: Source> Browser<S> {
             .sync_create()
             .build();
         let search = gtk::SearchEntry::builder()
-            .placeholder_text("Find by name")
+            .placeholder_text(S::SEARCH_HINT)
             .width_chars(28)
             .build();
         let search_bar = gtk::SearchBar::builder().child(&search).build();
         search_bar.connect_entry(&search);
         let find = gtk::ToggleButton::builder()
             .icon_name("system-search-symbolic")
-            .tooltip_text("Find by name (Ctrl+F)")
+            .tooltip_text(format!("{} (Ctrl+F)", S::SEARCH_HINT))
             .build();
         find.add_css_class("flat");
         find.bind_property("active", &search_bar, "search-mode-enabled")
@@ -186,7 +205,13 @@ impl<S: Source> Browser<S> {
             let query = query.clone();
             move |obj| {
                 let q = query.borrow();
-                q.is_empty() || entry::<S::Id>(obj).name.to_lowercase().contains(q.as_str())
+                let item = entry::<S::Id>(obj);
+                q.is_empty()
+                    || item.name.to_lowercase().contains(q.as_str())
+                    || item
+                        .keywords
+                        .iter()
+                        .any(|word| word.to_lowercase().contains(q.as_str()))
             }
         });
         let filtered = gtk::FilterListModel::new(Some(rows.clone()), Some(filter.clone()));
@@ -248,6 +273,7 @@ impl<S: Source> Browser<S> {
         let b = Rc::new(Self {
             source: Arc::new(source),
             sidebar,
+            panel,
             viewer: Rc::downgrade(viewer),
             stack: stack.downgrade(),
             history: RefCell::new(History::new(initial)),
@@ -386,7 +412,12 @@ impl<S: Source> Browser<S> {
             let item = row.item().unwrap();
             let item = entry::<S::Id>(&item);
             label.set_text(&item.name);
-            cell.set_tooltip_text(Some(&item.name));
+            let tip = if item.keywords.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{}\n{}", item.name, item.keywords.join(" · "))
+            };
+            cell.set_tooltip_text(Some(&tip));
             if tiles {
                 icon.set_pixel_size(if item.folder { 96 } else { 32 });
             }
@@ -600,6 +631,11 @@ impl<S: Source> Browser<S> {
             match result.unwrap_or_else(|_| Err("Could not list this location".into())) {
                 Ok(listing) => {
                     b.location(&next.location, &listing.title);
+                    if let Some(panel) = &b.panel
+                        && let Some(folder) = b.source.folder(&next.location)
+                    {
+                        (panel.on_folder)(folder);
+                    }
                     b.up.set_sensitive(listing.parent.is_some());
                     b.parent.replace(listing.parent);
                     if !typing {
@@ -653,7 +689,7 @@ impl<S: Source> Browser<S> {
             self.empty_label.set_text(if self.rows.n_items() == 0 {
                 "No folders or supported images"
             } else {
-                "No matching names"
+                "No matches"
             });
             self.empty.set_visible(true);
         }

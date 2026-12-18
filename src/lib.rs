@@ -1,6 +1,7 @@
 mod collection;
 pub use collection::{open_collection, open_path};
 mod browser;
+pub use browser::tree::{BrowserPanel, ImageTree, TreeItem, browse_path, browse_tree};
 use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
@@ -1041,7 +1042,7 @@ pub fn run() -> glib::ExitCode {
             .default_width(1200)
             .default_height(800)
             .build();
-        build_ui(&window, start.clone(), None);
+        build_ui(&window, start.clone(), None, Default::default());
         window.fullscreen();
         window.present();
     });
@@ -1056,7 +1057,12 @@ enum Start {
     View(Vec<PathBuf>, usize),
 }
 
-fn build_ui(window: &gtk::ApplicationWindow, start: Start, reader: Option<collection::Reader>) {
+fn build_ui(
+    window: &gtk::ApplicationWindow,
+    start: Start,
+    reader: Option<collection::Reader>,
+    options: browser::tree::Options,
+) {
     let (paths, index, browse) = match start {
         Start::Browse(location, selected) => (Vec::new(), 0, Some((location, selected))),
         Start::View(paths, index) => (paths, index, None),
@@ -1370,7 +1376,7 @@ fn build_ui(window: &gtk::ApplicationWindow, start: Start, reader: Option<collec
     });
 
     let show_browser = browse.is_some();
-    let show = browser::launcher(&viewer, &stack, browse);
+    let show = browser::launcher(&viewer, &stack, browse, options);
     let space_held = Rc::new(Cell::new(false));
     let space_dragged = Rc::new(Cell::new(false));
 

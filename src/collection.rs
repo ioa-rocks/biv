@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) type Reader = Box<dyn FnMut(usize) -> Result<Vec<u8>, String> + Send>;
 
-fn key(i: usize, name: String) -> PathBuf {
+pub(super) fn key(i: usize, name: String) -> PathBuf {
     let label = name.replace(|c: char| c == '/' || c.is_control(), "_");
     let label = match label.as_str() {
         "" | "." | ".." => "image",
@@ -13,7 +13,7 @@ fn key(i: usize, name: String) -> PathBuf {
     PathBuf::from(format!("/biv-selection/{i}/{label}"))
 }
 
-fn position(path: &Path) -> Option<usize> {
+pub(super) fn position(path: &Path) -> Option<usize> {
     path.parent()?.file_name()?.to_str()?.parse().ok()
 }
 
@@ -38,13 +38,23 @@ pub fn open_collection(
         .enumerate()
         .map(|(i, name)| key(i, name))
         .collect();
-    build_ui(window, Start::View(paths, index), Some(Box::new(read)));
+    build_ui(
+        window,
+        Start::View(paths, index),
+        Some(Box::new(read)),
+        Default::default(),
+    );
     Ok(())
 }
 
 /// Browse a real file or directory with native file actions.
 pub fn open_path(window: &gtk::ApplicationWindow, path: &Path) -> Result<(), String> {
-    build_ui(window, local_selection(path, false)?, None);
+    build_ui(
+        window,
+        local_selection(path, false)?,
+        None,
+        Default::default(),
+    );
     Ok(())
 }
 

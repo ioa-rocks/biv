@@ -8,27 +8,32 @@ const PREVIEW_EDGE: i32 = 1280;
 
 pub(super) type Pixels = (i32, i32, Vec<u8>);
 
+pub(super) fn bytes_preview(path: &Path, bytes: &[u8], edge: i32) -> Result<Pixels, String> {
+    init_vips()?;
+    let (data, orientation) = if is_raw_image(path) {
+        let info = parse_raw_file(bytes)?;
+        (&bytes[info.preview], info.orientation)
+    } else {
+        (bytes, 1)
+    };
+    let image = ops::thumbnail_buffer_with_opts(
+        data,
+        edge,
+        &ops::ThumbnailBufferOptions {
+            height: edge,
+            size: ops::Size::Down,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    rgba_pixels(orient_upright(image, orientation)?)
+}
+
 pub(super) fn file_preview(path: &Path, edge: i32) -> Result<Pixels, String> {
     init_vips()?;
     if is_raw_image(path) || path.to_str().is_none() {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let (data, orientation) = if is_raw_image(path) {
-            let info = parse_raw_file(&bytes)?;
-            (&bytes[info.preview], info.orientation)
-        } else {
-            (&bytes[..], 1)
-        };
-        let image = ops::thumbnail_buffer_with_opts(
-            data,
-            edge,
-            &ops::ThumbnailBufferOptions {
-                height: edge,
-                size: ops::Size::Down,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        return rgba_pixels(orient_upright(image, orientation)?);
+        return bytes_preview(path, &bytes, edge);
     }
     let image = ops::thumbnail_with_opts(
         path.to_str().unwrap(),

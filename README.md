@@ -95,9 +95,9 @@ on image open.
 The internal `Source` interface separates listing, stable IDs, optional
 thumbnails and viewer keys. Filesystem folders and read-only collections
 share the browser. Sources can supply sidebar sections and destinations
-through `Source::places`. This lets a future Vault source use album IDs
-without exposing filesystem actions. Embedded read-only collections omit
-the sidebar.
+through `Source::places`. Flat read-only collections omit the sidebar.
+A host can supply its own places and actions with `BrowserPanel` for a
+native folder (`browse_path`) or a read-only tree (`browse_tree`).
 
 ## Desktop integration
 
@@ -110,6 +110,13 @@ searching never requests originals. They load on demand and
 disable prefetch, file deletion, external launch and file editing.
 The caller retains responsibility for content validation and access.
 Escape or the back arrow restores the previous window child.
+
+The `ImageTree` interface lists one relative folder at a time on a worker.
+The host gives each revision a stable numeric index, a display name and
+optional search keywords. List mode filters names and keywords locally.
+Preview, visible tiles and opening an image call the host's byte reader.
+The viewer has no knowledge of bucket paths, keys or transport. The
+embedding app decides how to handle folder changes and user consent.
 
 ## Keys and controls
 
