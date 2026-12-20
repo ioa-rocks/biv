@@ -1,6 +1,7 @@
 mod collection;
 pub use collection::{open_collection, open_path};
 mod browser;
+pub use browser::tools::{BrowserImage, FolderView};
 pub use browser::tree::{BrowserPanel, ImageTree, TreeItem, browse_path, browse_tree};
 use gtk::gdk;
 use gtk::glib;

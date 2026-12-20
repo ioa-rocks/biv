@@ -286,7 +286,7 @@ fn folder_and_collection_round_trips() {
     assert!(navigation(&window).is_none());
 
     // A tree uses provider indices, including after filtering by metadata.
-    use better_image_view::{BrowserPanel, ImageTree, TreeItem, browse_tree};
+    use better_image_view::{BrowserImage::Item, BrowserPanel, ImageTree, TreeItem, browse_tree};
     use std::{path::Path, rc::Rc, sync::Arc};
     struct Photos(mpsc::Sender<usize>);
     impl ImageTree for Photos {
@@ -296,6 +296,11 @@ fn folder_and_collection_round_trips() {
         fn list(&self, _: &Path) -> Result<Vec<TreeItem>, String> {
             Ok(vec![
                 TreeItem::Folder("next".into()),
+                TreeItem::Image {
+                    index: 19,
+                    name: "zoo.jpg".into(),
+                    keywords: vec![],
+                },
                 TreeItem::Image {
                     index: 42,
                     name: "flower.jpg".into(),
@@ -309,15 +314,26 @@ fn folder_and_collection_round_trips() {
         }
     }
     let (tx, rx) = mpsc::channel();
+    let handle = Rc::new(std::cell::RefCell::new(None));
+    let out = handle.clone();
     let panel = BrowserPanel {
         widget: gtk::Box::new(gtk::Orientation::Vertical, 0),
-        on_folder: Rc::new(|path| assert_eq!(path, Path::new("Tokyo"))),
+        on_folder: Rc::new(move |path, _, view| {
+            assert_eq!(path, Path::new("Tokyo"));
+            out.replace(Some(view));
+        }),
     };
     browse_tree(&window, Arc::new(Photos(tx)), Path::new("Tokyo"), panel);
     let stack = window.child().and_downcast::<gtk::Stack>().unwrap();
     let grid = grid_view(&stack);
     let rows = grid.model().unwrap();
-    wait_until(|| rows.n_items() == 2);
+    wait_until(|| rows.n_items() == 3);
+    let view = handle.take().unwrap();
+    assert_eq!(view.images(), [Item(42), Item(19)]);
+    view.show_only([Item(19)]);
+    assert_eq!(rows.n_items(), 1);
+    view.clear_filter();
+    assert_eq!(rows.n_items(), 3);
     key(&stack, Key::f, gdk::ModifierType::CONTROL_MASK);
     let search = stack
         .visible_child()
@@ -331,8 +347,13 @@ fn folder_and_collection_round_trips() {
     entry.set_text("blossom");
     wait_until(|| rows.n_items() == 1);
     assert!(rx.try_recv().is_err());
+    assert_eq!(view.images(), [Item(42)]);
+    view.show_only(view.images());
+    entry.set_text("");
+    assert_eq!(rows.n_items(), 1);
     grid.emit_by_name::<()>("activate", &[&0u32]);
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), 42);
     assert!(window.title().unwrap().starts_with("flower.jpg"));
+    assert!(window.title().unwrap().ends_with("1 / 1"));
     window.close();
 }

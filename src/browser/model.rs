@@ -25,6 +25,10 @@ pub(super) trait Source: Send + Sync + 'static {
     // an opaque cache key, never a path to open on the local filesystem.
     fn viewer_key(&self, image: &Self::Id) -> PathBuf;
 
+    fn image(&self, image: &Self::Id) -> super::BrowserImage {
+        super::BrowserImage::File(self.viewer_key(image))
+    }
+
     const SEARCH_HINT: &'static str = "Find by name";
     const HAS_THUMBNAILS: bool = false;
     fn thumbnail(&self, _: &Self::Id, _: i32) -> Result<super::thumbnails::Pixels, String> {

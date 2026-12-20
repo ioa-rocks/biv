@@ -118,6 +118,13 @@ Preview, visible tiles and opening an image call the host's byte reader.
 The viewer has no knowledge of bucket paths, keys or transport. The
 embedding app decides how to handle folder changes and user consent.
 
+The panel's `on_folder` callback receives the path, an empty toolbar box
+and a `FolderView`. Use `images()` for the current matching file paths or
+provider indices, `show_only` to narrow both the grid and viewer sequence
+and `clear_filter` to restore the folder. Reloading or navigating expires
+the old handle. A host can add a map or another content filter without
+teaching the standalone viewer about its data source.
+
 ## Keys and controls
 
 - Page Down, Space, or mouse wheel down at default zoom: next image

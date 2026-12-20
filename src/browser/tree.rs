@@ -85,6 +85,10 @@ impl Source for Tree {
         trail
     }
 
+    fn image(&self, image: &PathBuf) -> BrowserImage {
+        BrowserImage::Item(collection::position(image).expect("tree image key"))
+    }
+
     fn viewer_key(&self, image: &PathBuf) -> PathBuf {
         image.clone()
     }
@@ -97,11 +101,13 @@ impl Source for Tree {
     }
 }
 
+pub type FolderCallback = Rc<dyn Fn(&Path, &gtk::Box, tools::FolderView)>;
+
 /// Additional places and folder actions owned by the embedding application.
 #[derive(Clone)]
 pub struct BrowserPanel {
     pub widget: gtk::Box,
-    pub on_folder: Rc<dyn Fn(&Path)>,
+    pub on_folder: FolderCallback,
 }
 
 #[derive(Clone, Default)]

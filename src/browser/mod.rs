@@ -4,7 +4,9 @@ mod header;
 mod model;
 mod places;
 mod thumbnails;
+pub(crate) mod tools;
 pub(crate) mod tree;
+use tools::{BrowserImage, Tools};
 
 use super::*;
 use gtk::gio;
@@ -84,6 +86,8 @@ struct Browser<S: Source> {
     parent: RefCell<Option<S::Id>>,
     loading: Cell<bool>,
     rows: gio::ListStore,
+    tools: Tools,
+    filter: gtk::CustomFilter,
     selection: gtk::SingleSelection,
     grid: gtk::GridView,
     scroll: gtk::ScrolledWindow,
@@ -194,6 +198,10 @@ impl<S: Source> Browser<S> {
         bar.start.append(&back);
         bar.start.append(&forward);
         bar.start.append(&up);
+        let tools = Tools::default();
+        if panel.is_some() {
+            bar.end.append(&tools.bar);
+        }
         bar.end.append(&find);
         bar.end.append(&views);
         bar.end.append(&close);
@@ -201,11 +209,19 @@ impl<S: Source> Browser<S> {
         body.append(&search_bar);
         let rows = gio::ListStore::new::<glib::BoxedAnyObject>();
         let query = Rc::new(RefCell::new(String::new()));
+        let source = Arc::new(source);
         let filter = gtk::CustomFilter::new({
+            let subset = tools.subset.clone();
+            let source = source.clone();
             let query = query.clone();
             move |obj| {
                 let q = query.borrow();
                 let item = entry::<S::Id>(obj);
+                if let Some(keys) = subset.borrow().as_ref()
+                    && (item.folder || !keys.contains(&source.image(&item.id)))
+                {
+                    return false;
+                }
                 q.is_empty()
                     || item.name.to_lowercase().contains(q.as_str())
                     || item
@@ -271,7 +287,9 @@ impl<S: Source> Browser<S> {
         stack.add_named(&body, Some("browser"));
 
         let b = Rc::new(Self {
-            source: Arc::new(source),
+            source,
+            tools,
+            filter: filter.clone(),
             sidebar,
             panel,
             viewer: Rc::downgrade(viewer),
@@ -631,11 +649,7 @@ impl<S: Source> Browser<S> {
             match result.unwrap_or_else(|_| Err("Could not list this location".into())) {
                 Ok(listing) => {
                     b.location(&next.location, &listing.title);
-                    if let Some(panel) = &b.panel
-                        && let Some(folder) = b.source.folder(&next.location)
-                    {
-                        (panel.on_folder)(folder);
-                    }
+                    b.tools.subset.take();
                     b.up.set_sensitive(listing.parent.is_some());
                     b.parent.replace(listing.parent);
                     if !typing {
@@ -658,6 +672,7 @@ impl<S: Source> Browser<S> {
                             .set_selected(selected.unwrap_or_else(|| fallback.min(count - 1)));
                     }
                     b.sidebar.highlight(&next.location);
+                    b.folder_tools(&next.location);
                     b.history.borrow_mut().commit(travel, next);
                     b.empty_message();
                 }
@@ -744,8 +759,14 @@ impl<S: Source> Browser<S> {
         };
         let mut paths = Vec::new();
         let mut index = 0;
-        // Filtering locates an image without changing next/previous order.
-        for obj in self.rows.iter::<glib::Object>().flatten() {
+        // Plain text searches locate an image in the full folder. A host
+        // selection is a collection in its own right.
+        let sequence: &gio::ListModel = if self.tools.subset.borrow().is_some() {
+            self.selection.upcast_ref()
+        } else {
+            self.rows.upcast_ref()
+        };
+        for obj in sequence.iter::<glib::Object>().flatten() {
             let row = entry::<S::Id>(&obj);
             if !row.folder {
                 if row.id == chosen.id {
