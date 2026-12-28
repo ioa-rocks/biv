@@ -1,5 +1,6 @@
 # Rust build output
 /target/
+/vault/target/
 
 # Codex/agent workspace metadata
 /.agents/

@@ -1,0 +1,317 @@
+//! Fabric stays outside the viewer. Discovery is a one-shot worker job.
+//! Only opening a bucket starts a session. Neither path invokes the offline CLI.
+//! Each session lists one folder and serves reads of its listed revisions.
+//! Metadata uses tab-separated UTF-8 lines. Image data follows a byte count.
+use super::*;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::FileTypeExt;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Location {
+    Local(PathBuf),
+    Folder(Arc<Bucket>, PathBuf),
+    // Relative bucket/object/revision/name. Native viewer paths are absolute.
+    Photo(PathBuf),
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Bucket {
+    id: String,
+    name: String,
+}
+
+pub(super) struct Desktop {
+    pub vault: bool,
+}
+
+impl Source for Desktop {
+    type Id = Location;
+    const HAS_THUMBNAILS: bool = true;
+
+    fn places(&self) -> Vec<Section<Location>> {
+        places::filesystem()
+    }
+
+    fn discover(&self) -> Option<Discovery<Location>> {
+        self.vault.then_some(Box::new(buckets))
+    }
+
+    fn folder<'a>(&self, location: &'a Location) -> Option<&'a Path> {
+        match location {
+            Location::Local(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    fn breadcrumbs(&self, location: &Location) -> Vec<(Location, String)> {
+        match location {
+            Location::Local(path) => local_trail(path)
+                .into_iter()
+                .map(|(p, n)| (Location::Local(p), n))
+                .collect(),
+            Location::Folder(bucket, path) => {
+                let mut trail = path
+                    .ancestors()
+                    .take(3)
+                    .map(|p| {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| bucket.name.clone());
+                        (Location::Folder(bucket.clone(), p.into()), name)
+                    })
+                    .collect::<Vec<_>>();
+                trail.reverse();
+                trail
+            }
+            Location::Photo(_) => vec![],
+        }
+    }
+
+    fn list(&self, location: &Location) -> Result<Listing<Location>, String> {
+        match location {
+            Location::Local(path) => list_files(path, Location::Local),
+            Location::Folder(bucket, path) => Session::start()
+                .ok_or(OFFLINE)?
+                .list(bucket, path)
+                .map_err(|_| OFFLINE.into()),
+            Location::Photo(_) => Err("Expected a folder".into()),
+        }
+    }
+
+    fn viewer_key(&self, image: &Location) -> PathBuf {
+        match image {
+            Location::Local(p) | Location::Photo(p) => p.clone(),
+            Location::Folder(_, _) => unreachable!("folder is not an image"),
+        }
+    }
+
+    fn is_remote(&self, id: &Location) -> bool {
+        !matches!(id, Location::Local(_))
+    }
+
+    fn thumbnail(&self, image: &Location, edge: i32) -> Result<thumbnails::Pixels, String> {
+        match image {
+            Location::Local(path) => thumbnails::file_preview(path, edge),
+            _ => Err("Expected a local image".into()),
+        }
+    }
+}
+
+const OFFLINE: &str = "Vault unavailable. Start Fabric and press F5.";
+
+fn command() -> Option<Command> {
+    let state = env::var_os("BIV_FABRIC_STATE")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/fabric-rs")))?;
+    if !state
+        .join("store/vault/control.sock")
+        .metadata()
+        .ok()?
+        .file_type()
+        .is_socket()
+    {
+        return None;
+    }
+    let helper = env::var_os("BIV_VAULT_HELPER")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("biv-vault"))
+        })?;
+    let mut cmd = Command::new(helper);
+    cmd.arg(state).stderr(Stdio::null());
+    Some(cmd)
+}
+
+fn buckets() -> Option<Section<Location>> {
+    let output = command()?.arg("buckets").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut places = vec![];
+    for line in std::str::from_utf8(&output.stdout).ok()?.lines() {
+        let (id, name) = line.split_once('\t')?;
+        if !hex(id, 64) || name.chars().any(char::is_control) {
+            return None;
+        }
+        let bucket = Bucket {
+            id: id.into(),
+            name: name.into(),
+        };
+        places.push(Place {
+            name: name.into(),
+            icon: "folder-remote-symbolic",
+            location: Location::Folder(Arc::new(bucket), PathBuf::new()),
+        });
+    }
+    Some(Section {
+        title: "Vault",
+        empty: "No buckets",
+        places,
+    })
+}
+
+struct Session {
+    child: Option<Child>,
+    input: std::process::ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Session {
+    fn start() -> Option<Self> {
+        let mut child = command()?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let output = BufReader::new(child.stdout.take()?);
+        let input = child.stdin.take()?;
+        Some(Session {
+            child: Some(child),
+            input,
+            output,
+        })
+    }
+
+    fn line(&mut self) -> io::Result<String> {
+        let mut line = String::new();
+        (&mut self.output).take(1 << 20).read_line(&mut line)?;
+        if line.pop() != Some('\n') {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(line)
+    }
+
+    fn list(mut self, bucket: &Arc<Bucket>, folder: &Path) -> io::Result<Listing<Location>> {
+        let mut entries = vec![];
+        writeln!(self.input, "list\t{}\t{}", bucket.id, folder.display())?;
+        loop {
+            let line = self.line()?;
+            let fields = line.split('\t').collect::<Vec<_>>();
+            let (name, id, keywords) = match fields.as_slice() {
+                ["end"] => break,
+                ["dir", name] if valid_name(name) => (
+                    *name,
+                    Location::Folder(bucket.clone(), folder.join(name)),
+                    vec![],
+                ),
+                ["file", token, name, tags @ ..]
+                    if valid_name(name) && valid_token(token, &bucket.id) =>
+                {
+                    let key = Path::new(token).join(name);
+                    (
+                        *name,
+                        Location::Photo(key),
+                        tags.iter().map(|s| s.to_string()).collect(),
+                    )
+                }
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            };
+            entries.push(Entry {
+                folder: matches!(id, Location::Folder(..)),
+                id,
+                name: name.into(),
+                keywords,
+            });
+        }
+        entries.sort_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.name.cmp(&b.name)));
+        // Folder-only levels have no need for a live process.
+        let reader = entries.iter().any(|e| !e.folder).then(|| self.reader());
+        Ok(Listing {
+            reader,
+            title: Path::new(&bucket.name).join(folder).display().to_string(),
+            parent: folder
+                .parent()
+                .map(|p| Location::Folder(bucket.clone(), p.to_owned())),
+            entries,
+        })
+    }
+
+    fn reader(self) -> RemoteReader {
+        let session = Mutex::new(Some(self));
+        Arc::new(move |key| {
+            let mut slot = session.lock().map_err(|_| OFFLINE)?;
+            // A truncated or malformed reply invalidates the stream.
+            match slot.as_mut().ok_or(OFFLINE)?.read(key) {
+                Ok(result) => result,
+                Err(_) => {
+                    *slot = None;
+                    Err(OFFLINE.into())
+                }
+            }
+        })
+    }
+
+    fn read(&mut self, key: &Path) -> io::Result<Result<Vec<u8>, String>> {
+        let token = key
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        writeln!(self.input, "read\t{token}")?;
+        let line = self.line()?;
+        if let Some(message) = line.strip_prefix("error\t") {
+            return Ok(Err(message.to_owned()));
+        }
+        let len = line
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=128 << 20).contains(n))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut bytes = vec![0; len];
+        self.output.read_exact(&mut bytes)?;
+        Ok(Ok(bytes))
+    }
+}
+
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn valid_token(token: &str, bucket: &str) -> bool {
+    let Some((id, rest)) = token.split_once('/') else {
+        return false;
+    };
+    let Some((object, blob)) = rest.split_once('/') else {
+        return false;
+    };
+    id == bucket && hex(object, 32) && hex(blob, 64)
+}
+
+fn valid_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains('/') && !name.chars().any(char::is_control)
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            gio::spawn_blocking(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_keys_cannot_point_to_local_paths_or_other_buckets() {
+        let bucket = "a".repeat(64);
+        let token = format!("{bucket}/{}/{}", "b".repeat(32), "c".repeat(64));
+        assert!(valid_token(&token, &bucket));
+        assert!(!valid_token(&token, &"d".repeat(64)));
+        assert!(!valid_token(&format!("/{token}"), &bucket));
+        assert!(!valid_token(&format!("{token}/.."), &bucket));
+        for name in [
+            "", ".", "..", "a/b", "/a.jpg", "a\tb.jpg", "a\nb.jpg", "a\0b",
+        ] {
+            assert!(!valid_name(name));
+        }
+    }
+}

@@ -4,6 +4,10 @@ use gtk::{gdk, glib, prelude::*};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+// The windows exercise keyboard focus on the same display.
+static DISPLAY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[track_caller]
 fn wait_until(mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     let context = glib::MainContext::default();
@@ -110,6 +114,7 @@ fn has_thumbnail(widget: &gtk::Widget) -> bool {
 #[test]
 #[ignore = "requires a GTK display"]
 fn folder_and_collection_round_trips() {
+    let _display = DISPLAY_LOCK.lock().unwrap();
     use gdk::Key;
     let plain = gdk::ModifierType::empty();
     let alt = gdk::ModifierType::ALT_MASK;
@@ -355,5 +360,173 @@ fn folder_and_collection_round_trips() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), 42);
     assert!(window.title().unwrap().starts_with("flower.jpg"));
     assert!(window.title().unwrap().ends_with("1 / 1"));
+    window.close();
+}
+
+fn find_button(root: &gtk::Widget, tip: &str) -> Option<gtk::Button> {
+    if root.tooltip_text().as_deref() == Some(tip) {
+        return root.clone().downcast().ok();
+    }
+    let mut child = root.first_child();
+    while let Some(w) = child {
+        if let Some(button) = find_button(&w, tip) {
+            return Some(button);
+        }
+        child = w.next_sibling();
+    }
+    None
+}
+
+#[test]
+#[ignore = "requires a GTK display"]
+fn vault_round_trip() {
+    let _display = DISPLAY_LOCK.lock().unwrap();
+    use gdk::Key;
+    use std::{
+        env, fs,
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        process::Command,
+    };
+
+    // Isolate GTK and the environment from the other test and any real Vault.
+    let Some(root) = env::var_os("BIV_TEST_ROOT") else {
+        let dir = env::temp_dir().join(format!("biv-vault-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("helper");
+        fs::write(&helper, include_str!("vault-helper.sh")).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(dir.join("store/vault")).unwrap();
+        let _socket = UnixListener::bind(dir.join("store/vault/control.sock")).unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "vault_round_trip", "--nocapture"])
+            .env("BIV_TEST_ROOT", &dir)
+            .env("BIV_FABRIC_STATE", &dir)
+            .env("BIV_VAULT_HELPER", &helper)
+            .status()
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(status.success());
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let dir = root.join("local");
+    fs::create_dir(&dir).unwrap();
+    for file in ["a.jpg", "b.jpg", "c.jpg"] {
+        fs::copy("test/flower.jpg", dir.join(file)).unwrap();
+    }
+    gtk::init().unwrap();
+    let window = gtk::ApplicationWindow::builder()
+        .default_width(900)
+        .default_height(600)
+        .build();
+    open_path(&window, &dir).unwrap();
+    window.present();
+    let stack = window.child().and_downcast::<gtk::Stack>().unwrap();
+    let grid = grid_view(&stack);
+    let rows = grid.model().and_downcast::<gtk::SingleSelection>().unwrap();
+    let places = workspace(&stack).first_child().unwrap();
+    let plain = gdk::ModifierType::empty();
+    let alt = gdk::ModifierType::ALT_MASK;
+    let open = |pos: u32| grid.emit_by_name::<()>("activate", &[&pos]);
+    let wait_rows = |count| wait_until(|| grid.is_sensitive() && rows.n_items() == count);
+    let overlay = stack
+        .child_by_name("viewer")
+        .unwrap()
+        .first_child()
+        .unwrap();
+    let status = overlay
+        .first_child()
+        .unwrap()
+        .next_sibling()
+        .and_downcast::<gtk::Label>()
+        .unwrap();
+    let info = status.next_sibling().and_downcast::<gtk::Label>().unwrap();
+    let reads = || fs::read_to_string(root.join("reads")).unwrap_or_default();
+
+    // Discovery cannot finish until the local folder is already usable.
+    wait_rows(3);
+    rows.set_selected(2);
+    fs::write(root.join("ready"), []).unwrap();
+    wait_until(|| find_button(&places, "Alpha").is_some());
+    assert_eq!(rows.selected(), 2);
+    key(&stack, Key::p, plain);
+    wait_until(|| preview(&stack).paintable().is_some());
+    for (i, bucket) in ["Alpha", "Beta"].iter().enumerate() {
+        find_button(&places, bucket).unwrap().emit_clicked();
+        wait_rows(1);
+        assert!(!preview(&stack).is_mapped());
+        open(0);
+        wait_rows(2);
+        key(&stack, Key::l, plain);
+        let search = stack
+            .visible_child()
+            .unwrap()
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .and_downcast::<gtk::SearchBar>()
+            .unwrap()
+            .child()
+            .and_downcast::<gtk::SearchEntry>()
+            .unwrap();
+        search.set_text("blossom");
+        wait_rows(1);
+        assert_eq!(reads().lines().count(), i);
+        open(0);
+        wait_until(|| info.text().starts_with("same.jpg"));
+        assert_eq!(reads().lines().count(), i + 1);
+        assert!(window.title().unwrap().starts_with("same.jpg"));
+        key(&stack, Key::Delete, plain);
+        assert_eq!(status.text(), "Read-only collection");
+        key(&stack, Key::e, plain);
+        assert!(status.text().contains("read-only"));
+        key(&stack, Key::Escape, plain);
+        assert_eq!(stack.visible_child_name().as_deref(), Some("browser"));
+        assert_eq!(search.text(), "blossom");
+        assert_eq!(rows.selected(), 0);
+        key(&stack, Key::Escape, plain);
+        wait_rows(2);
+        rows.set_selected(1);
+    }
+    let tokens = reads();
+    let tokens: Vec<_> = tokens.lines().collect();
+    assert_eq!(tokens.len(), 2);
+    assert_ne!(tokens[0], tokens[1]);
+    for count in [1, 2, 1, 3] {
+        key(&stack, Key::Left, alt);
+        wait_rows(count);
+        if count == 2 {
+            assert_eq!(rows.selected(), 1);
+        }
+    }
+    assert_eq!(rows.selected(), 2);
+    key(&stack, Key::Right, alt);
+    wait_rows(1);
+    key(&stack, Key::Right, alt);
+    wait_rows(2);
+
+    rows.set_selected(0);
+    key(&stack, Key::p, plain);
+    wait_until(|| preview(&stack).paintable().is_some());
+    assert_eq!(reads().lines().count(), 3);
+    key(&stack, Key::t, plain);
+    wait_until(|| has_thumbnail(grid.upcast_ref()));
+    key(&stack, Key::t, plain);
+
+    // Losing the daemon inside a subfolder must not strand Back in Vault.
+    fs::write(root.join("offline"), []).unwrap();
+    key(&stack, Key::Left, alt);
+    wait_rows(3);
+    assert!(preview(&stack).is_mapped());
+    // A stale shortcut should leave the local selection alone too.
+    find_button(&places, "Alpha").unwrap().emit_clicked();
+    wait_rows(3);
+    assert_eq!(rows.selected(), 2);
+    key(&stack, Key::F5, plain);
+    wait_rows(3);
+    wait_until(|| find_button(&places, "Alpha").is_none());
+    wait_until(|| preview(&stack).paintable().is_some());
+    open(2);
+    wait_until(|| info.text().starts_with("c.jpg"));
     window.close();
 }

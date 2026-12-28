@@ -99,6 +99,38 @@ through `Source::places`. Flat read-only collections omit the sidebar.
 A host can supply its own places and actions with `BrowserPanel` for a
 native folder (`browse_path`) or a read-only tree (`browse_tree`).
 
+### Optional Vault buckets
+
+Standalone BIV can show **Vault** below Network. Choose a bucket, open a
+folder and press **L** to search filenames and tags in that folder. Entering
+Vault from a native folder starts in List. Listing and searching in List
+read metadata only. Preview, visible tiles and opening a photo can fetch
+originals. BIV disables prefetch, editing, deletion and Open With for these
+images. **Alt+Left** returns through the same history to your local folder.
+
+The normal build has no IOA dependencies. For Vault support, place
+`ioa-gallery`, `fabric-rs` and `ioa-identity` under `../../IOA/` relative
+to this checkout. Run `just vault` or build the two executables together
+with the following commands.
+
+```bash
+cargo build --release
+cargo build --release --manifest-path vault/Cargo.toml --target-dir target
+```
+
+Keep `biv-vault` next to `biv`, or set `BIV_VAULT_HELPER` to its full path.
+The helper uses Gallery's read-only client for JPEG, PNG and WebP, including
+sealed photos with a matching local key. Gallery's size and decoding limits
+apply. Each request identifies the bucket, object and listed revision.
+No Gallery profile, import or index is needed.
+
+Direct image launches do no Vault discovery. On opening the browser and
+on **F5**, a worker checks for the local Vault socket under
+`~/.local/share/fabric-rs`. Set `BIV_FABRIC_STATE` to use another workspace.
+If the helper or daemon is unavailable, the sidebar omits Vault. BIV never
+starts Fabric or opens its offline store. Start the daemon and press **F5**
+to discover buckets without restarting BIV.
+
 ## Desktop integration
 
 IOA Gallery embeds this same GTK viewer. The Rust library exports

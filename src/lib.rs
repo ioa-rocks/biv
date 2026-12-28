@@ -325,9 +325,11 @@ impl ImageCanvas {
     }
 }
 
-#[derive(Debug)]
+type RemoteReader = Arc<dyn Fn(&Path) -> Result<Vec<u8>, String> + Send + Sync>;
+
 enum LoaderCommand {
     Batch {
+        remote: Option<RemoteReader>,
         generation: u64,
         paths: Vec<PathBuf>,
         full_resolution: bool,
@@ -496,6 +498,8 @@ struct Viewer {
     window: gtk::ApplicationWindow,
     cache: FrameCache,
     loader_tx: mpsc::Sender<LoaderCommand>,
+    remote: Option<(mpsc::Sender<LoaderCommand>, RemoteReader)>,
+    event_tx: mpsc::Sender<LoaderEvent>,
     skip_delete_confirmation: Cell<bool>,
     full_resolution: Cell<bool>,
     playback: RefCell<Option<Playback>>,
@@ -544,7 +548,7 @@ impl Viewer {
             self.present_frame(&frame);
             self.update_load_status(&frame);
         } else {
-            if self.collection {
+            if self.read_only() {
                 self.clear_image();
             }
             self.status.set_text("Loading…");
@@ -561,19 +565,47 @@ impl Viewer {
         self.info.set_text("");
     }
 
-    fn open_selection(&mut self, paths: Vec<PathBuf>, index: usize) {
+    fn read_only(&self) -> bool {
+        self.collection || self.remote.is_some()
+    }
+
+    fn open_selection(
+        &mut self,
+        paths: Vec<PathBuf>,
+        index: usize,
+        reader: Option<RemoteReader>,
+    ) -> Result<(), String> {
+        // Never queue a local file behind a slow Vault fetch. Only start a
+        // second loader when a Vault image is actually opened.
+        if let Some(reader) = reader {
+            if let Some((_, current)) = &mut self.remote {
+                *current = reader;
+            } else {
+                let (tx, rx) = mpsc::channel();
+                let events = self.event_tx.clone();
+                thread::Builder::new()
+                    .name("vault-loader".into())
+                    .spawn(move || loader_loop(rx, events, None))
+                    .map_err(|e| format!("Could not start Vault loader — {e}"))?;
+                self.remote = Some((tx, reader));
+            }
+            self.edit_panel.set_reveal_child(false);
+        } else if let Some((tx, _)) = self.remote.take() {
+            let _ = tx.send(LoaderCommand::Stop);
+        }
         let same_image = self.paths.get(self.index) == Some(&paths[index]);
         self.paths = paths;
         self.index = index;
         self.from_browser = true;
         if same_image && self.cache.contains(self.current_path()) {
             self.update_title();
-            return;
+            return Ok(());
         }
         self.clear_image();
         self.direction = 1;
         self.generation += 1;
         self.show_or_load();
+        Ok(())
     }
 
     fn update_title(&self) {
@@ -696,9 +728,9 @@ impl Viewer {
     }
 
     fn toggle_edit(&self) {
-        if self.collection {
+        if self.read_only() {
             self.status
-                .set_text("Save a copy from Gallery to edit this photo");
+                .set_text("Quick Edit is unavailable for read-only images");
             return;
         }
         if self
@@ -752,6 +784,9 @@ impl Viewer {
     }
 
     fn open_with(&self) {
+        if self.read_only() {
+            return;
+        }
         let file = gtk::gio::File::for_path(self.current_path());
         let launcher = gtk::FileLauncher::new(Some(&file));
         launcher.set_always_ask(true);
@@ -841,7 +876,7 @@ impl Viewer {
         if !self.cache.contains(self.current_path()) {
             requested.push(self.current_path().to_path_buf());
         }
-        let offsets: &[i32] = if self.collection || self.full_resolution.get() {
+        let offsets: &[i32] = if self.read_only() || self.full_resolution.get() {
             &[]
         } else if self.direction >= 0 {
             &[1, 2, -1]
@@ -858,7 +893,12 @@ impl Viewer {
             }
         }
         requested.dedup();
-        let _ = self.loader_tx.send(LoaderCommand::Batch {
+        let (loader, remote) = match &self.remote {
+            Some((tx, read)) => (tx, Some(read.clone())),
+            None => (&self.loader_tx, None),
+        };
+        let _ = loader.send(LoaderCommand::Batch {
+            remote,
             generation: self.generation,
             paths: requested,
             full_resolution: self.full_resolution.get(),
@@ -1274,9 +1314,10 @@ fn build_ui(
 
     let (loader_tx, loader_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
+    let events = event_tx.clone();
     thread::Builder::new()
         .name("image-loader".into())
-        .spawn(move || loader_loop(loader_rx, event_tx, reader))
+        .spawn(move || loader_loop(loader_rx, events, reader))
         .expect("could not start image loader");
 
     let cache_mb = env::var("BETTER_IMAGE_VIEW_CACHE_MB")
@@ -1307,6 +1348,8 @@ fn build_ui(
         window: window.clone(),
         cache: FrameCache::new(cache_mb * 1024 * 1024),
         loader_tx,
+        remote: None,
+        event_tx,
         skip_delete_confirmation: Cell::new(false),
         full_resolution: Cell::new(false),
         playback: RefCell::new(None),
@@ -1377,7 +1420,7 @@ fn build_ui(
     });
 
     let show_browser = browse.is_some();
-    let show = browser::launcher(&viewer, &stack, browse, options);
+    let show = browser::launcher(&viewer, &stack, browse, options, !embedded);
     let space_held = Rc::new(Cell::new(false));
     let space_dragged = Rc::new(Cell::new(false));
 
@@ -1489,7 +1532,7 @@ fn build_ui(
                 gdk::Key::Return | gdk::Key::KP_Enter => show(false),
                 gdk::Key::l | gdk::Key::L => show(true),
                 gdk::Key::Escape if !embedded && viewer.borrow().from_browser => show(false),
-                gdk::Key::Delete if collection => {
+                gdk::Key::Delete if viewer.borrow().read_only() => {
                     viewer.borrow().status.set_text("Read-only collection")
                 }
                 gdk::Key::Delete => request_delete(viewer.clone()),
@@ -1704,9 +1747,7 @@ fn install_context_menu(viewer: Rc<RefCell<Viewer>>) {
     menu.set_margin_bottom(6);
     menu.set_margin_start(6);
     menu.set_margin_end(6);
-    if !viewer.borrow().collection {
-        menu.append(&open_with);
-    }
+    menu.append(&open_with);
     menu.append(&copy_bitmap);
     menu.append(&copy_filename);
     let popover = gtk::Popover::builder()
@@ -1761,7 +1802,12 @@ fn install_context_menu(viewer: Rc<RefCell<Viewer>>) {
 
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_SECONDARY);
+    let viewer = Rc::downgrade(&viewer);
     click.connect_pressed(move |_, _, x, y| {
+        let Some(viewer) = viewer.upgrade() else {
+            return;
+        };
+        open_with.set_visible(!viewer.borrow().read_only());
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         popover.popup();
     });
@@ -1769,7 +1815,7 @@ fn install_context_menu(viewer: Rc<RefCell<Viewer>>) {
 }
 
 fn request_save_copy(viewer: Rc<RefCell<Viewer>>) {
-    if viewer.borrow().collection {
+    if viewer.borrow().read_only() {
         return;
     }
     let (source, rotation, maximum_edge, window) = {
@@ -2856,6 +2902,7 @@ fn loader_loop(
         let LoaderCommand::Batch {
             mut generation,
             mut paths,
+            mut remote,
             mut full_resolution,
         } = command
         else {
@@ -2867,10 +2914,12 @@ fn loader_loop(
                 Ok(LoaderCommand::Batch {
                     generation: newer_generation,
                     paths: newer_paths,
+                    remote: newer_remote,
                     full_resolution: newer_full_resolution,
                 }) => {
                     generation = newer_generation;
                     paths = newer_paths;
+                    remote = newer_remote;
                     full_resolution = newer_full_resolution;
                 }
                 Ok(command @ LoaderCommand::DecodeMemory { .. }) => {
@@ -2896,7 +2945,10 @@ fn loader_loop(
                     LoaderCommand::Stop => return,
                 }
             }
-            let decoded = if let Some(read) = reader.as_mut() {
+            let decoded = if let Some(read) = &remote {
+                read(&path)
+                    .and_then(|bytes| decode_image_bytes(&path, bytes.into(), full_resolution))
+            } else if let Some(read) = reader.as_mut() {
                 collection::fetch(read, &path)
                     .and_then(|bytes| decode_image_bytes(&path, bytes, full_resolution))
             } else {

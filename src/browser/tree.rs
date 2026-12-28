@@ -62,6 +62,7 @@ impl Source for Tree {
         entries.sort_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.name.cmp(&b.name)));
         let title = Path::new(self.0.title()).join(folder).display().to_string();
         Ok(Listing {
+            reader: None,
             title,
             parent: folder.parent().map(Path::to_owned),
             entries,

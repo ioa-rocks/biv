@@ -1,0 +1,10 @@
+# Separate manifest so the ordinary viewer never resolves IOA path dependencies.
+[package]
+name = "biv-vault"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+gallery-core = { path = "../../../IOA/ioa-gallery/crates/gallery-core" }
+anyhow = "1"

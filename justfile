@@ -6,6 +6,10 @@ help:
 build:
     cargo build --release
 
+# Build the viewer and optional Vault helper (requires the IOA checkouts)
+vault: build
+    cargo build --release --manifest-path vault/Cargo.toml --target-dir target
+
 # Build and open an image
 run image:
     cargo run --release -- "{{image}}"

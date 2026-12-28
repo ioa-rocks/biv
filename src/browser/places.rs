@@ -1,14 +1,15 @@
 //! The source supplies destinations. The sidebar only handles presentation
 //! and sends the chosen ID through normal browser navigation.
+use super::vault::Location;
 use super::*;
 use std::collections::BTreeMap;
 
-pub(super) fn filesystem() -> Vec<Section<PathBuf>> {
+pub(super) fn filesystem() -> Vec<Section<Location>> {
     use glib::UserDirectory::*;
     let mut shortcuts = vec![Place {
         name: "Home".into(),
         icon: "user-home-symbolic",
-        location: glib::home_dir(),
+        location: Location::Local(glib::home_dir()),
     }];
     for (kind, name, icon) in [
         (Pictures, "Pictures", "folder-pictures-symbolic"),
@@ -17,12 +18,14 @@ pub(super) fn filesystem() -> Vec<Section<PathBuf>> {
         (Documents, "Documents", "folder-documents-symbolic"),
     ] {
         if let Some(location) = glib::user_special_dir(kind)
-            && !shortcuts.iter().any(|p| p.location == location)
+            && !shortcuts
+                .iter()
+                .any(|p| matches!(&p.location, Location::Local(path) if *path == location))
         {
             shortcuts.push(Place {
                 name: name.into(),
                 icon,
-                location,
+                location: Location::Local(location),
             });
         }
     }
@@ -30,7 +33,7 @@ pub(super) fn filesystem() -> Vec<Section<PathBuf>> {
     let mut devices = vec![Place {
         name: "File System".into(),
         icon: "drive-harddisk-system-symbolic",
-        location: PathBuf::from("/"),
+        location: Location::Local("/".into()),
     }];
     let mut network = Vec::new();
     // Desktop volume monitors may omit system mounts, including fstab NAS
@@ -44,7 +47,11 @@ pub(super) fn filesystem() -> Vec<Section<PathBuf>> {
         let root = mount.root();
         // The local viewer needs a usable path, including GVfs FUSE paths.
         let Some(path) = root.path() else { continue };
-        if path == Path::new("/") || shortcuts.iter().any(|p| p.location == path) {
+        if path == Path::new("/")
+            || shortcuts
+                .iter()
+                .any(|p| matches!(&p.location, Location::Local(dir) if *dir == path))
+        {
             continue;
         }
         let remote = !root.is_native() || mounts.contains_key(&path);
@@ -59,7 +66,7 @@ pub(super) fn filesystem() -> Vec<Section<PathBuf>> {
         group.push(Place {
             name,
             icon,
-            location,
+            location: Location::Local(location),
         });
     }
     vec![
@@ -127,6 +134,8 @@ fn network_mounts(table: &[u8]) -> BTreeMap<PathBuf, (String, bool)> {
 pub(super) struct Sidebar<I> {
     pub toggle: gtk::ToggleButton,
     pub scroll: gtk::ScrolledWindow,
+    discovered: RefCell<Option<Section<I>>>,
+    discovering: Cell<bool>,
     buttons: RefCell<Vec<(I, gtk::Button)>>,
     groups: RefCell<BTreeMap<&'static str, gtk::Expander>>,
 }
@@ -149,6 +158,8 @@ impl<I: Eq> Sidebar<I> {
         Self {
             toggle,
             scroll,
+            discovered: Default::default(),
+            discovering: Cell::new(false),
             buttons: Default::default(),
             groups: Default::default(),
         }
@@ -216,6 +227,25 @@ impl<S: Source> Browser<S> {
         });
     }
 
+    pub(super) fn discover_places(self: &Rc<Self>) {
+        let Some(discover) = self.source.discover() else {
+            return;
+        };
+        if self.sidebar.discovering.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let section = gio::spawn_blocking(discover).await.ok().flatten();
+            let Some(b) = weak.upgrade() else { return };
+            b.sidebar.discovering.set(false);
+            let had_section = b.sidebar.discovered.replace(section).is_some();
+            if had_section || b.sidebar.discovered.borrow().is_some() {
+                b.refresh_places();
+            }
+        });
+    }
+
     pub(super) fn refresh_places(self: &Rc<Self>) {
         let sections = self.source.places();
         let sidebar = &self.sidebar;
@@ -240,7 +270,8 @@ impl<S: Source> Browser<S> {
         }
         let mut buttons = Vec::new();
         let old = sidebar.groups.take();
-        for group in sections {
+        let discovered = sidebar.discovered.borrow();
+        for group in sections.iter().chain(discovered.iter()) {
             let header = gtk::Label::new(Some(group.title));
             header.add_css_class("biv-section");
             let items = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -258,7 +289,7 @@ impl<S: Source> Browser<S> {
                 hint.set_margin_start(12);
                 items.append(&hint);
             }
-            for place in group.places {
+            for place in &group.places {
                 let button = gtk::Button::builder()
                     .child(&label(place.icon, &place.name))
                     .tooltip_text(&place.name)
@@ -272,7 +303,7 @@ impl<S: Source> Browser<S> {
                     }
                 });
                 items.append(&button);
-                buttons.push((place.location, button));
+                buttons.push((place.location.clone(), button));
             }
             body.append(&section);
             sidebar.groups.borrow_mut().insert(group.title, section);

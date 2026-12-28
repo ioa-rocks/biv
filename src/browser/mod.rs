@@ -6,6 +6,7 @@ mod places;
 mod thumbnails;
 pub(crate) mod tools;
 pub(crate) mod tree;
+mod vault;
 use tools::{BrowserImage, Tools};
 
 use super::*;
@@ -14,8 +15,7 @@ use model::*;
 use std::rc::Weak;
 
 pub(super) fn images_in(directory: &Path) -> Result<Vec<PathBuf>, String> {
-    Ok(Filesystem
-        .list(&directory.to_owned())?
+    Ok(list_files(directory, std::convert::identity)?
         .entries
         .into_iter()
         .filter(|entry| !entry.folder)
@@ -32,6 +32,7 @@ pub(super) fn launcher(
     stack: &gtk::Stack,
     start: Option<(PathBuf, Option<PathBuf>)>,
     options: tree::Options,
+    standalone: bool,
 ) -> Show {
     let viewer = Rc::downgrade(viewer);
     let stack = stack.downgrade();
@@ -64,8 +65,13 @@ pub(super) fn launcher(
                     (path.parent().unwrap().to_owned(), Some(path.to_owned()))
                 });
                 Browser::mount(
-                    Filesystem,
-                    Visit::new(location, selected),
+                    vault::Desktop {
+                        vault: standalone && options.panel.is_none(),
+                    },
+                    Visit::new(
+                        vault::Location::Local(location),
+                        selected.map(vault::Location::Local),
+                    ),
                     &viewer,
                     &stack,
                     options.panel.clone(),
@@ -83,6 +89,7 @@ struct Browser<S: Source> {
     viewer: Weak<RefCell<Viewer>>,
     stack: glib::WeakRef<gtk::Stack>,
     history: RefCell<History<S::Id>>,
+    reader: RefCell<Option<RemoteReader>>,
     parent: RefCell<Option<S::Id>>,
     loading: Cell<bool>,
     rows: gio::ListStore,
@@ -101,6 +108,7 @@ struct Browser<S: Source> {
     back: gtk::Button,
     forward: gtk::Button,
     up: gtk::Button,
+    local_view: RefCell<Option<gtk::ToggleButton>>,
     list: gtk::ToggleButton,
     preview: gtk::ToggleButton,
     tiles: gtk::ToggleButton,
@@ -295,6 +303,7 @@ impl<S: Source> Browser<S> {
             viewer: Rc::downgrade(viewer),
             stack: stack.downgrade(),
             history: RefCell::new(History::new(initial)),
+            reader: RefCell::new(None),
             parent: RefCell::new(None),
             loading: Cell::new(false),
             rows,
@@ -311,12 +320,14 @@ impl<S: Source> Browser<S> {
             back,
             forward,
             up,
+            local_view: Default::default(),
             list,
             preview,
             tiles,
             previews,
         });
         b.refresh_places();
+        b.discover_places();
         if !viewer.borrow().collection {
             b.watch_mounts();
         }
@@ -559,6 +570,7 @@ impl<S: Source> Browser<S> {
                 Key::BackSpace => b.travel(Key::Up),
                 Key::F5 => {
                     b.refresh_places();
+                    b.discover_places();
                     b.navigate(Travel::Refresh, b.snapshot());
                 }
                 Key::p | Key::P if S::HAS_THUMBNAILS => b.toggle_view(&b.preview),
@@ -649,6 +661,25 @@ impl<S: Source> Browser<S> {
             match result.unwrap_or_else(|_| Err("Could not list this location".into())) {
                 Ok(listing) => {
                     b.location(&next.location, &listing.title);
+                    let remote = b.source.is_remote(&next.location);
+                    if remote != b.source.is_remote(&b.history.borrow().current.location) {
+                        if remote {
+                            // Local tiles or auto-preview are not a request to
+                            // download originals from a newly opened bucket.
+                            let active = [&b.list, &b.preview, &b.tiles]
+                                .into_iter()
+                                .find(|v| v.is_active());
+                            b.local_view.replace(active.cloned());
+                            b.list.set_active(true);
+                            b.search.set_placeholder_text(Some("Find by name or tag"));
+                        } else {
+                            if let Some(view) = b.local_view.take() {
+                                view.set_active(true);
+                            }
+                            b.search.set_placeholder_text(Some(S::SEARCH_HINT));
+                        }
+                    }
+                    b.reader.replace(listing.reader);
                     b.tools.subset.take();
                     b.up.set_sensitive(listing.parent.is_some());
                     b.parent.replace(listing.parent);
@@ -676,7 +707,26 @@ impl<S: Source> Browser<S> {
                     b.history.borrow_mut().commit(travel, next);
                     b.empty_message();
                 }
-                Err(error) => b.message(&error),
+                Err(error) => {
+                    // Don't strand Back inside an offline bucket. Commit the
+                    // jump only if the previous native directory still lists.
+                    if matches!(travel, Travel::Back) && b.source.is_remote(&next.location) {
+                        let local = b
+                            .history
+                            .borrow()
+                            .back
+                            .iter()
+                            .rev()
+                            .find(|v| !b.source.is_remote(&v.location))
+                            .cloned();
+                        if let Some(local) = local {
+                            b.loading.set(false);
+                            b.navigate(Travel::Back, local);
+                            return;
+                        }
+                    }
+                    b.message(&error);
+                }
             }
             b.back.set_sensitive(!b.history.borrow().back.is_empty());
             b.forward
@@ -775,8 +825,13 @@ impl<S: Source> Browser<S> {
                 paths.push(self.source.viewer_key(&row.id));
             }
         }
-        viewer.borrow_mut().open_selection(paths, index);
-        self.dismiss();
+        let result = viewer
+            .borrow_mut()
+            .open_selection(paths, index, self.reader.borrow().clone());
+        match result {
+            Ok(()) => self.dismiss(),
+            Err(message) => self.message(&message),
+        }
     }
 
     fn dismiss(&self) {

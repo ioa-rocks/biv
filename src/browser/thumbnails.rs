@@ -248,9 +248,18 @@ impl<S: Source> Browser<S> {
         previews.busy.set(true);
         let weak = Rc::downgrade(self);
         let source = self.source.clone();
+        let reader = self.reader.borrow().clone();
         glib::spawn_future_local(async move {
             let key = id.clone();
-            let result = gtk::gio::spawn_blocking(move || source.thumbnail(&key, edge)).await;
+            let result = gtk::gio::spawn_blocking(move || {
+                if let Some(read) = reader {
+                    let path = source.viewer_key(&key);
+                    bytes_preview(&path, &read(&path)?, edge)
+                } else {
+                    source.thumbnail(&key, edge)
+                }
+            })
+            .await;
             let Some(browser) = weak.upgrade() else {
                 return;
             };
