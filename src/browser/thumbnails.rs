@@ -185,17 +185,21 @@ impl<S: Source> Browser<S> {
         let weak = Rc::downgrade(self);
         self.selection.connect_selected_item_notify(move |_| {
             if let Some(b) = weak.upgrade()
-                && b.preview.is_active()
                 && !b.loading.get()
             {
-                b.update_preview();
+                if b.preview.is_active() {
+                    b.update_preview();
+                }
+                if b.map_button.is_active() {
+                    b.map_selection();
+                }
             }
         });
     }
 
     // Coalesce binds and scroll events until GTK has laid out the new cells.
     pub(super) fn schedule_previews(self: &Rc<Self>) {
-        if !self.tiles.is_active() || self.previews.scheduled.replace(true) {
+        if !self.thumbnail_grid() || self.previews.scheduled.replace(true) {
             return;
         }
         let weak = Rc::downgrade(self);
@@ -217,7 +221,7 @@ impl<S: Source> Browser<S> {
             &previews.busy
         };
         if busy.get()
-            || (self.tiles.is_active() && previews.scheduled.get())
+            || (self.thumbnail_grid() && previews.scheduled.get())
             || !self.grid.is_mapped()
             || self.loading.get()
         {
@@ -232,7 +236,7 @@ impl<S: Source> Browser<S> {
                 id,
                 PREVIEW_EDGE,
             )
-        } else if self.tiles.is_active() {
+        } else if self.thumbnail_grid() {
             let area = Rect::new(
                 0.,
                 0.,

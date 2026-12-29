@@ -2,6 +2,7 @@
 //! the show callback. Widget signals and background work hold weak references.
 mod gallery;
 mod header;
+mod map;
 mod model;
 mod places;
 mod thumbnails;
@@ -113,6 +114,9 @@ struct Browser<S: Source> {
     list: gtk::ToggleButton,
     preview: gtk::ToggleButton,
     tiles: gtk::ToggleButton,
+    split: gtk::Paned,
+    map_button: gtk::ToggleButton,
+    map: RefCell<Option<Rc<map::Panel>>>,
     previews: thumbnails::Previews<S::Id>,
 }
 
@@ -192,6 +196,12 @@ impl<S: Source> Browser<S> {
         views.append(&list);
         views.append(&preview);
         views.append(&tiles);
+        let map_button = view("mark-location-symbolic");
+        map_button.set_group(Some(&list));
+        map_button.set_tooltip_text(Some("Photo map (M)"));
+        map_button.set_visible(false);
+        map_button.set_focus_on_click(false);
+        views.append(&map_button);
         if S::HAS_THUMBNAILS && !viewer.borrow().paths.is_empty() {
             preview.set_active(true);
         } else {
@@ -325,6 +335,9 @@ impl<S: Source> Browser<S> {
             list,
             preview,
             tiles,
+            split,
+            map_button,
+            map: Default::default(),
             previews,
         });
         b.refresh_places();
@@ -346,12 +359,18 @@ impl<S: Source> Browser<S> {
         let weak = Rc::downgrade(&b);
         b.search.connect_changed(move |search| {
             query.replace(search.text().to_lowercase());
+            if let Some(b) = weak.upgrade()
+                && b.map_button.is_active()
+            {
+                b.tools.subset.take();
+            }
             filter.changed(gtk::FilterChange::Different);
             if let Some(b) = weak.upgrade()
                 && !b.loading.get()
             {
                 b.empty_message();
                 b.scroll_to_selection();
+                b.map_listing();
             }
         });
         if S::HAS_THUMBNAILS {
@@ -397,10 +416,15 @@ impl<S: Source> Browser<S> {
         self.search.select_region(0, -1);
     }
 
+    fn thumbnail_grid(&self) -> bool {
+        self.tiles.is_active() || self.map_button.is_active()
+    }
+
     fn set_layout(self: &Rc<Self>) {
+        self.map_layout();
         self.previews.pane.set_visible(self.preview.is_active());
         self.update_preview();
-        let tiles = self.tiles.is_active();
+        let tiles = self.thumbnail_grid();
         self.grid.set_max_columns(if tiles { 32 } else { 1 });
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(move |_, obj| {
@@ -457,7 +481,16 @@ impl<S: Source> Browser<S> {
             let tip = if item.keywords.is_empty() {
                 item.name.clone()
             } else {
-                format!("{}\n{}", item.name, item.keywords.join(" · "))
+                format!(
+                    "{}\n{}",
+                    item.name,
+                    item.keywords
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                )
             };
             cell.set_tooltip_text(Some(&tip));
             if tiles {
@@ -525,7 +558,7 @@ impl<S: Source> Browser<S> {
                 b.dismiss();
             }
         });
-        for button in [&self.list, &self.preview, &self.tiles] {
+        for button in [&self.list, &self.preview, &self.tiles, &self.map_button] {
             let weak = Rc::downgrade(self);
             button.connect_toggled(move |button| {
                 if button.is_active()
@@ -553,6 +586,14 @@ impl<S: Source> Browser<S> {
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
             use gdk::Key;
             match key {
+                Key::m | Key::M if !typing && b.map_button.is_visible() && !b.loading.get() => {
+                    if b.map_button.is_active() {
+                        b.tiles.set_active(true)
+                    } else {
+                        b.map_button.set_active(true)
+                    }
+                }
+                _ if !typing && b.map_button.is_active() && b.map_key(key) => {}
                 Key::g | Key::G if !typing && b.source.gallery("").is_some() => b.show_gallery(""),
                 Key::F9 if b.sidebar.toggle.is_visible() => {
                     b.sidebar.toggle.set_active(!b.sidebar.toggle.is_active());
@@ -682,6 +723,7 @@ impl<S: Source> Browser<S> {
                     };
                     let remote = b.source.is_remote(&next.location);
                     let gallery = b.source.is_gallery(&next.location);
+                    b.map_button.set_visible(gallery);
                     if (was_remote, was_gallery) != (remote, gallery) {
                         if !was_remote && !was_gallery {
                             let active = [&b.list, &b.preview, &b.tiles]
@@ -729,6 +771,7 @@ impl<S: Source> Browser<S> {
                     b.sidebar.highlight(&next.location);
                     b.folder_tools(&next.location);
                     b.history.borrow_mut().commit(travel, next);
+                    b.map_listing();
                     b.empty_message();
                 }
                 Err(error) => {

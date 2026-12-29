@@ -146,6 +146,30 @@ queries from the terminal, run `target/release/biv-index search 'trip AND sea*'`
 The [revision-index library](index/revision-index/README.md) supports other
 data such as document bodies without depending on BIV or IOA.
 
+### Photo map
+
+Build with `just gallery` or `just vault`. In the browser press **G** for
+All Photos, then **M** for the map. The location button also works in a
+named collection. Existing photo indexes already contain the GPS field.
+
+- Click a pin to narrow the thumbnails and viewer sequence to those photos.
+  A numbered pin groups nearby photos. **Escape**, **Show all** or clicking
+  empty map space clears the pin selection. **M** returns to tiles.
+- Drag to pan, scroll to zoom around the pointer, or use **+** and **−**.
+  Press **0** to fit all mapped photos in the current search.
+- **L** searches the collection and refits the map. Photos without GPS
+  remain in the gallery and have no pin. The highlighted pin follows the
+  selected thumbnail.
+
+The map uses saved coordinates and cached thumbnails. It works offline
+without contacting a tile service, geocoding photos or opening originals.
+The bundled [Natural Earth](https://www.naturalearthdata.com/about/terms-of-use/)
+data provides a regional overview with coastlines, lakes, national borders
+and city labels. Street detail is unavailable. The viewer requests the map
+from `biv-index` only when this view opens. The data is checked in.
+Maintainers can regenerate it from the pinned release with
+`python3 index/map/pack.py` using an internet connection.
+
 ### Optional Vault buckets
 
 Standalone BIV can show **Vault** below Network. Choose a bucket, open a

@@ -293,7 +293,7 @@ impl Session {
                 break;
             }
             let fields = line.split('\t').collect::<Vec<_>>();
-            let ["file", token, file, date, other @ ..] = fields.as_slice() else {
+            let ["file", token, file, date, camera, gps, other @ ..] = fields.as_slice() else {
                 return Err(io::ErrorKind::InvalidData.into());
             };
             if !hex(token, 64)
@@ -303,7 +303,9 @@ impl Session {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let key = Path::new("gallery").join(token).join(file);
-            let mut keywords = vec![date.to_string()];
+            // Keep the first three metadata slots stable, even when absent.
+            // Never interpret a camera name or a Vault tag as coordinates.
+            let mut keywords = vec![date.to_string(), camera.to_string(), gps.to_string()];
             keywords.extend(
                 other
                     .iter()

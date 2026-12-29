@@ -297,6 +297,12 @@ fn main() -> Result<()> {
         println!("biv-index {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if action == "basemap" {
+        io::stdout()
+            .lock()
+            .write_all(include_bytes!("../map/world.bin"))?;
+        return Ok(());
+    }
     let path = location()?;
     if action == "path" {
         println!("{}", path.display());

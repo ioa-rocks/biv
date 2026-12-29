@@ -1695,6 +1695,7 @@ fn show_help(parent: &gtk::ApplicationWindow) {
         ("Search by name", "L or Ctrl+F in browser"),
         ("Parent / history", "Backspace / Alt+Left, Alt+Right"),
         ("Browser preview / tiles", "P / T"),
+        ("All Photos / photo map", "G / M in a gallery"),
         ("Focus / toggle places", "F6 / F9"),
         ("Open this help", "H"),
         ("Back or quit", "Q or Escape"),

@@ -377,6 +377,35 @@ fn find_button(root: &gtk::Widget, tip: &str) -> Option<gtk::Button> {
     None
 }
 
+// Build an EXIF GPS directory at 35° N, 140° E for an offline gallery test.
+fn located_photo() -> Vec<u8> {
+    let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+    let field = |tag: u16, kind: u16, count: u32, value: u32| {
+        [
+            tag.to_le_bytes().as_slice(),
+            &kind.to_le_bytes(),
+            &count.to_le_bytes(),
+            &value.to_le_bytes(),
+        ]
+        .concat()
+    };
+    exif.extend(field(0x8825, 4, 1, 26));
+    exif.extend([0, 0, 0, 0, 4, 0]);
+    exif.extend(field(1, 2, 2, b'N' as u32));
+    exif.extend(field(2, 5, 3, 80));
+    exif.extend(field(3, 2, 2, b'E' as u32));
+    exif.extend(field(4, 5, 3, 104));
+    exif.extend([0; 4]);
+    for n in [35u32, 1, 0, 1, 0, 1, 140, 1, 0, 1, 0, 1] {
+        exif.extend(n.to_le_bytes());
+    }
+    let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
+    jpeg.extend(((exif.len() + 2) as u16).to_be_bytes());
+    jpeg.extend(exif);
+    jpeg.extend(&include_bytes!("../test/flower.jpg")[2..]);
+    jpeg
+}
+
 #[test]
 #[ignore = "requires a GTK display"]
 fn vault_round_trip() {
@@ -535,7 +564,7 @@ fn vault_round_trip() {
     if env::var_os("BIV_TEST_INDEX_HELPER").is_some() {
         // A collection is independent of the unavailable Vault.
         fs::create_dir(dir.join("Trip")).unwrap();
-        fs::copy("test/flower.jpg", dir.join("Trip/rose.jpg")).unwrap();
+        fs::write(dir.join("Trip/rose.jpg"), located_photo()).unwrap();
         find_button(&places, "Add this folder…")
             .unwrap()
             .emit_clicked();
@@ -551,6 +580,47 @@ fn vault_round_trip() {
             .emit_clicked();
         wait_rows(4);
         wait_until(|| has_thumbnail(grid.upcast_ref()));
+        // With no window manager under Xvfb, restore focus after the dialogs.
+        window.present();
+        wait_until(|| window.is_active());
+        key(&stack, Key::m, plain);
+        let panel = split(&stack).end_child().unwrap();
+        let summary = panel
+            .first_child()
+            .unwrap()
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        let canvas = panel
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .and_downcast::<gtk::DrawingArea>()
+            .unwrap();
+        wait_until(|| canvas.width() > 0 && summary.text() == "1 of 4 on map");
+        let drag = canvas
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .flatten()
+            .find_map(|c| c.downcast::<gtk::GestureDrag>().ok())
+            .unwrap();
+        let click_pin = || {
+            drag.emit_by_name::<()>(
+                "drag-begin",
+                &[
+                    &(canvas.width() as f64 / 2.),
+                    &(canvas.height() as f64 / 2.),
+                ],
+            );
+            drag.emit_by_name::<()>("drag-end", &[&0f64, &0f64]);
+            rows.n_items() == 1
+        };
+        wait_until(click_pin);
+        assert_eq!(summary.text(), "1 selected");
+        key(&stack, Key::Escape, plain);
+        wait_rows(4);
+        key(&stack, Key::plus, plain);
+        key(&stack, Key::_0, plain);
         key(&stack, Key::l, plain);
         let search = stack
             .visible_child()
@@ -563,12 +633,12 @@ fn vault_round_trip() {
             .child()
             .and_downcast::<gtk::SearchEntry>()
             .unwrap();
+        search.set_text("a.jpg");
+        wait_until(|| summary.text() == "No GPS data in these photos");
         search.set_text("Trip");
+        wait_until(|| summary.text() == "1 of 1 on map");
         wait_rows(1);
         open(0);
-        // With no window manager under Xvfb, explicitly restore focus after the dialogs.
-        window.present();
-        wait_until(|| window.is_active());
         wait_until(|| info.text().starts_with("rose.jpg"));
         key(&stack, Key::Escape, plain);
         wait_rows(1);
