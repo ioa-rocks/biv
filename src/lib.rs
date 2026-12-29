@@ -1069,6 +1069,10 @@ pub fn run() -> glib::ExitCode {
 
     let mut args = env::args_os().skip(1);
     let arg = args.next();
+    if arg.as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("biv {}", env!("CARGO_PKG_VERSION"));
+        return glib::ExitCode::SUCCESS;
+    }
     let list = arg.as_deref() == Some(std::ffi::OsStr::new("--list"));
     let file = if list { args.next() } else { arg };
     let path = PathBuf::from(file.unwrap_or_else(|| ".".into()));

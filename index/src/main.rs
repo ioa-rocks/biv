@@ -293,6 +293,10 @@ fn gallery(path: &Path, roots: Vec<Root>, query: Option<&str>) -> Result<()> {
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let action = args.first().map(String::as_str).unwrap_or("");
+    if action == "--version" {
+        println!("biv-index {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let path = location()?;
     if action == "path" {
         println!("{}", path.display());

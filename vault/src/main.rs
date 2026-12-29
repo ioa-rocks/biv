@@ -18,6 +18,10 @@ fn valid_path(name: &str) -> bool {
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("biv-vault {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

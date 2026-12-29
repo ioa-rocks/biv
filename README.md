@@ -51,6 +51,11 @@ run `just test-browser` for the browser, collections and Vault round-trip tests.
 All three builds work from this checkout with Cargo dependencies and the system
 packages above. Install the selected executables together from `target/release/`.
 
+Use `--version` on `biv`, `biv-index` or `biv-vault` to check the installed
+version. Bump all three together for each release, using the minor version
+for new features and the patch version for fixes. The standalone
+`revision-index` library has its own version.
+
 ## Folder browser
 
 Run `biv` for the current directory or `biv /path/to/photos` for a folder.
