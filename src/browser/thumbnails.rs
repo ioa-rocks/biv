@@ -58,6 +58,7 @@ pub(super) struct Previews<I> {
     generation: Cell<u64>,
     ready: RefCell<Option<I>>,
     busy: Cell<bool>,
+    remote_busy: Cell<bool>,
     scheduled: Cell<bool>,
 }
 
@@ -97,6 +98,7 @@ impl<I> Default for Previews<I> {
             ready: RefCell::new(None),
             pending: Default::default(),
             busy: Cell::new(false),
+            remote_busy: Cell::new(false),
             scheduled: Cell::new(false),
         }
     }
@@ -207,7 +209,14 @@ impl<S: Source> Browser<S> {
 
     fn load_visible(self: &Rc<Self>) {
         let previews = &self.previews;
-        if previews.busy.get()
+        // A slow provider must not block the first local preview on return.
+        let remote = self.reader.borrow().is_some();
+        let busy = if remote {
+            &previews.remote_busy
+        } else {
+            &previews.busy
+        };
+        if busy.get()
             || (self.tiles.is_active() && previews.scheduled.get())
             || !self.grid.is_mapped()
             || self.loading.get()
@@ -245,7 +254,7 @@ impl<S: Source> Browser<S> {
         } else {
             return;
         };
-        previews.busy.set(true);
+        busy.set(true);
         let weak = Rc::downgrade(self);
         let source = self.source.clone();
         let reader = self.reader.borrow().clone();
@@ -254,7 +263,14 @@ impl<S: Source> Browser<S> {
             let result = gtk::gio::spawn_blocking(move || {
                 if let Some(read) = reader {
                     let path = source.viewer_key(&key);
-                    bytes_preview(&path, &read(&path)?, edge)
+                    let bytes = read(&path, Rendition::Preview)?;
+                    // Indexed previews are JPEG even for RAW originals.
+                    let format = if source.is_gallery(&key) {
+                        Path::new("preview.jpg")
+                    } else {
+                        &path
+                    };
+                    bytes_preview(format, &bytes, edge)
                 } else {
                     source.thumbnail(&key, edge)
                 }
@@ -264,7 +280,11 @@ impl<S: Source> Browser<S> {
                 return;
             };
             let p = &browser.previews;
-            p.busy.set(false);
+            if remote {
+                p.remote_busy.set(false);
+            } else {
+                p.busy.set(false);
+            }
             let texture = result
                 .ok()
                 .and_then(Result::ok)

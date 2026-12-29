@@ -325,7 +325,13 @@ impl ImageCanvas {
     }
 }
 
-type RemoteReader = Arc<dyn Fn(&Path) -> Result<Vec<u8>, String> + Send + Sync>;
+#[derive(Clone, Copy)]
+enum Rendition {
+    Preview,
+    Original,
+}
+
+type RemoteReader = Arc<dyn Fn(&Path, Rendition) -> Result<Vec<u8>, String> + Send + Sync>;
 
 enum LoaderCommand {
     Batch {
@@ -2946,7 +2952,7 @@ fn loader_loop(
                 }
             }
             let decoded = if let Some(read) = &remote {
-                read(&path)
+                read(&path, Rendition::Original)
                     .and_then(|bytes| decode_image_bytes(&path, bytes.into(), full_resolution))
             } else if let Some(read) = reader.as_mut() {
                 collection::fetch(read, &path)

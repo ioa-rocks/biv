@@ -37,7 +37,9 @@ If [`just`](https://just.systems/) is installed, the project also provides short
 repeatable commands for the usual options:
 
 ```bash
-just build
+just build       # viewer only
+just gallery     # viewer and local collection indexing
+just vault       # viewer, collection indexing and Vault
 just run /path/to/image.jpg
 just debug-print /path/to/image.jpg
 just check
@@ -45,7 +47,9 @@ just test
 ```
 
 Run `just` without arguments to list all available recipes. With a GTK display,
-run `cargo test --test browser -- --ignored` for the browser round-trip test.
+run `just test-browser` for the browser, collections and Vault round-trip tests.
+All three builds work from this checkout with Cargo dependencies and the system
+packages above. Install the selected executables together from `target/release/`.
 
 ## Folder browser
 
@@ -99,6 +103,44 @@ through `Source::places`. Flat read-only collections omit the sidebar.
 A host can supply its own places and actions with `BrowserPanel` for a
 native folder (`browse_path`) or a read-only tree (`browse_tree`).
 
+### Optional photo collections
+
+Build with `just gallery`. Without just, build the viewer and then run
+`cargo build --release --manifest-path index/Cargo.toml --target-dir target`.
+Keep `biv-index` beside `biv`, or set `BIV_INDEX_HELPER` to its full path.
+The viewer starts the helper only when you use Collections. Opening files
+and browsing normal folders never requests indexing or creates a database.
+
+1. Open a folder and choose **Collections → Add this folder…**. Accept
+   **Photos** or enter a name. Reuse a name to combine disjoint folders.
+   The scan includes subfolders on the same filesystem and skips hidden
+   entries and symbolic links. It reads the photos, including on mounted
+   network shares. You can keep browsing or stop a scan.
+2. Press **G** in the browser for **All Photos**. Tiles are sorted newest
+   first by EXIF date, with the local modification date in UTC as a fallback.
+   **L** filters by filename, relative path, collection, date, camera, GPS
+   coordinates or Vault tags. Open a photo to page through the filtered
+   selection. **Alt+Left** in the browser restores the previous location.
+3. Use **Manage collections…** to open a named collection, rescan a folder
+   or forget it. Rescans check the inventory and process changes and pending
+   work. **F5** reloads the saved listing. There is no background watcher.
+
+Listings and cached 320 px previews work offline. Opening an original requires
+the source and the indexed revision. Collections are read-only. Forgetting a
+folder removes its index entries and previews, leaving originals in place.
+
+**Privacy** — Adding a folder saves names, metadata including GPS, search
+terms and previews **unencrypted** on this device, even for sealed Vault
+photos. The default private database is `$XDG_DATA_HOME/biv/collections.sqlite`
+(usually `~/.local/share/biv/collections.sqlite`). Set `BIV_INDEX_DIR` to an
+absolute private directory (0700) to choose another location. The index is
+never published to Fabric. Forgetting does not guarantee secure erasure.
+
+The browser uses substring filtering on the current listing. For full-text
+queries from the terminal, run `target/release/biv-index search 'trip AND sea*'`.
+The [revision-index library](index/revision-index/README.md) supports other
+data such as document bodies without depending on BIV or IOA.
+
 ### Optional Vault buckets
 
 Standalone BIV can show **Vault** below Network. Choose a bucket, open a
@@ -108,21 +150,23 @@ read metadata only. Preview, visible tiles and opening a photo can fetch
 originals. BIV disables prefetch, editing, deletion and Open With for these
 images. **Alt+Left** returns through the same history to your local folder.
 
-The normal build has no IOA dependencies. For Vault support, place
-`ioa-gallery`, `fabric-rs` and `ioa-identity` under `../../IOA/` relative
-to this checkout. Run `just vault` or build the two executables together
-with the following commands.
+Build with `just vault` or add the following command after the gallery build.
 
 ```bash
-cargo build --release
 cargo build --release --manifest-path vault/Cargo.toml --target-dir target
 ```
 
-Keep `biv-vault` next to `biv`, or set `BIV_VAULT_HELPER` to its full path.
-The helper uses Gallery's read-only client for JPEG, PNG and WebP, including
-sealed photos with a matching local key. Gallery's size and decoding limits
-apply. Each request identifies the bucket, object and listed revision.
-No Gallery profile, import or index is needed.
+Keep `biv-vault` next to both executables, or set `BIV_VAULT_HELPER` to
+its full path. The helper uses the [vendored clients](vault/vendor/README.md)
+to read JPEG, PNG and WebP, including sealed photos with a matching local
+key. Each request identifies the bucket, object and listed revision.
+
+Use **Add this folder…** inside a bucket to include it in a collection.
+Scanning uses only locally held originals and never requests downloads.
+Photos without locally readable bytes remain searchable by name and tags.
+Rescan once the bytes and keys are available to fill in missing previews.
+Opening an indexed Vault original can fetch it. Browsing the saved gallery
+does not require Fabric to be installed or running.
 
 Direct image launches do no Vault discovery. On opening the browser and
 on **F5**, a worker checks for the local Vault socket under

@@ -402,6 +402,11 @@ fn vault_round_trip() {
             .env("BIV_TEST_ROOT", &dir)
             .env("BIV_FABRIC_STATE", &dir)
             .env("BIV_VAULT_HELPER", &helper)
+            .env("BIV_INDEX_DIR", dir.join("index"))
+            .env(
+                "BIV_INDEX_HELPER",
+                env::var_os("BIV_TEST_INDEX_HELPER").unwrap_or_default(),
+            )
             .status()
             .unwrap();
         fs::remove_dir_all(dir).unwrap();
@@ -526,7 +531,62 @@ fn vault_round_trip() {
     wait_rows(3);
     wait_until(|| find_button(&places, "Alpha").is_none());
     wait_until(|| preview(&stack).paintable().is_some());
-    open(2);
+    assert!(!root.join("index").exists());
+    if env::var_os("BIV_TEST_INDEX_HELPER").is_some() {
+        // A collection is independent of the unavailable Vault.
+        fs::create_dir(dir.join("Trip")).unwrap();
+        fs::copy("test/flower.jpg", dir.join("Trip/rose.jpg")).unwrap();
+        find_button(&places, "Add this folder…")
+            .unwrap()
+            .emit_clicked();
+        let dialog = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|w| w.title().as_deref() == Some("Add folder to collection"))
+            .unwrap();
+        dialog
+            .default_widget()
+            .and_downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        wait_rows(4);
+        wait_until(|| has_thumbnail(grid.upcast_ref()));
+        key(&stack, Key::l, plain);
+        let search = stack
+            .visible_child()
+            .unwrap()
+            .first_child()
+            .unwrap()
+            .next_sibling()
+            .and_downcast::<gtk::SearchBar>()
+            .unwrap()
+            .child()
+            .and_downcast::<gtk::SearchEntry>()
+            .unwrap();
+        search.set_text("Trip");
+        wait_rows(1);
+        open(0);
+        // With no window manager under Xvfb, explicitly restore focus after the dialogs.
+        window.present();
+        wait_until(|| window.is_active());
+        wait_until(|| info.text().starts_with("rose.jpg"));
+        key(&stack, Key::Escape, plain);
+        wait_rows(1);
+        key(&stack, Key::Escape, plain);
+        wait_rows(4);
+        key(&stack, Key::Left, alt);
+        wait_rows(4);
+        wait_until(|| preview(&stack).is_mapped());
+        assert_eq!(rows.selected(), 3);
+        key(&stack, Key::g, plain);
+        wait_until(|| has_thumbnail(grid.upcast_ref()));
+        key(&stack, Key::Left, alt);
+        wait_until(|| preview(&stack).is_mapped());
+        wait_rows(4);
+        open(3);
+    } else {
+        open(2);
+    }
     wait_until(|| info.text().starts_with("c.jpg"));
     window.close();
 }

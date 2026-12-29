@@ -17,6 +17,18 @@ pub(super) trait Source: Send + Sync + 'static {
         None
     }
 
+    fn gallery(&self, _: &str) -> Option<Self::Id> {
+        None
+    }
+
+    fn index_target(&self, _: &Self::Id) -> Option<super::gallery::Target> {
+        None
+    }
+
+    fn is_gallery(&self, _: &Self::Id) -> bool {
+        false
+    }
+
     fn is_remote(&self, _: &Self::Id) -> bool {
         false
     }

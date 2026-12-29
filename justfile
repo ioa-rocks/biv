@@ -6,8 +6,12 @@ help:
 build:
     cargo build --release
 
-# Build the viewer and optional Vault helper (requires the IOA checkouts)
-vault: build
+# Build the viewer and the on-demand collections helper
+gallery: build
+    cargo build --release --manifest-path index/Cargo.toml --target-dir target
+
+# Build the viewer with both optional helpers
+vault: gallery
     cargo build --release --manifest-path vault/Cargo.toml --target-dir target
 
 # Build and open an image
@@ -25,10 +29,18 @@ check:
 # Run the test suite
 test:
     cargo test
+    cargo test --manifest-path index/Cargo.toml --workspace --target-dir target
+
+# Exercise collections and the browser on a GTK display
+test-browser:
+    cargo build --manifest-path index/Cargo.toml --target-dir target
+    BIV_TEST_INDEX_HELPER="$PWD/target/debug/biv-index" cargo test --test browser -- --ignored
 
 # Check Rust formatting
 fmt:
     cargo fmt --check
+    cargo fmt --manifest-path index/Cargo.toml --all --check
+    cargo fmt --manifest-path vault/Cargo.toml --check
 
 # Remove Cargo build artifacts
 clean:

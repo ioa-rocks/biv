@@ -11,6 +11,8 @@ use std::sync::Mutex;
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Location {
     Local(PathBuf),
+    Gallery(String),
+    Indexed(PathBuf),
     Folder(Arc<Bucket>, PathBuf),
     // Relative bucket/object/revision/name. Native viewer paths are absolute.
     Photo(PathBuf),
@@ -23,7 +25,7 @@ pub(super) struct Bucket {
 }
 
 pub(super) struct Desktop {
-    pub vault: bool,
+    pub standalone: bool,
 }
 
 impl Source for Desktop {
@@ -31,11 +33,46 @@ impl Source for Desktop {
     const HAS_THUMBNAILS: bool = true;
 
     fn places(&self) -> Vec<Section<Location>> {
-        places::filesystem()
+        let mut sections = places::filesystem();
+        if let Some(location) = self.gallery("") {
+            sections.insert(
+                1,
+                Section {
+                    title: "Collections",
+                    empty: "",
+                    places: vec![Place {
+                        name: "All Photos".into(),
+                        icon: "view-grid-symbolic",
+                        location,
+                    }],
+                },
+            );
+        }
+        sections
+    }
+
+    fn gallery(&self, name: &str) -> Option<Location> {
+        self.standalone.then(|| Location::Gallery(name.to_owned()))
+    }
+
+    fn is_gallery(&self, id: &Location) -> bool {
+        matches!(id, Location::Gallery(_) | Location::Indexed(_))
+    }
+
+    fn index_target(&self, id: &Location) -> Option<gallery::Target> {
+        Some(match id {
+            Location::Local(path) => gallery::Target::Folder(path.to_str()?.into()),
+            Location::Folder(bucket, path) => gallery::Target::Vault(
+                bucket.id.clone(),
+                path.to_str()?.into(),
+                bucket.name.clone(),
+            ),
+            _ => return None,
+        })
     }
 
     fn discover(&self) -> Option<Discovery<Location>> {
-        self.vault.then_some(Box::new(buckets))
+        self.standalone.then_some(Box::new(buckets))
     }
 
     fn folder<'a>(&self, location: &'a Location) -> Option<&'a Path> {
@@ -66,30 +103,44 @@ impl Source for Desktop {
                 trail.reverse();
                 trail
             }
-            Location::Photo(_) => vec![],
+            Location::Gallery(_) | Location::Photo(_) | Location::Indexed(_) => vec![],
         }
     }
 
     fn list(&self, location: &Location) -> Result<Listing<Location>, String> {
         match location {
             Location::Local(path) => list_files(path, Location::Local),
-            Location::Folder(bucket, path) => Session::start()
+            Location::Gallery(name) => {
+                let mut cmd = Command::new(gallery::helper()?);
+                cmd.arg("serve").stderr(Stdio::null());
+                if !name.is_empty() {
+                    cmd.arg(name);
+                }
+                Session::start(cmd)
+                    .ok_or(gallery::MISSING)?
+                    .gallery(name)
+                    .map_err(|_| {
+                        "Could not read the collection index. Check its permissions and version."
+                            .into()
+                    })
+            }
+            Location::Folder(bucket, path) => Session::start(command().ok_or(OFFLINE)?)
                 .ok_or(OFFLINE)?
                 .list(bucket, path)
                 .map_err(|_| OFFLINE.into()),
-            Location::Photo(_) => Err("Expected a folder".into()),
+            Location::Photo(_) | Location::Indexed(_) => Err("Expected a folder".into()),
         }
     }
 
     fn viewer_key(&self, image: &Location) -> PathBuf {
         match image {
-            Location::Local(p) | Location::Photo(p) => p.clone(),
-            Location::Folder(_, _) => unreachable!("folder is not an image"),
+            Location::Local(p) | Location::Photo(p) | Location::Indexed(p) => p.clone(),
+            Location::Gallery(_) | Location::Folder(_, _) => unreachable!("folder is not an image"),
         }
     }
 
     fn is_remote(&self, id: &Location) -> bool {
-        !matches!(id, Location::Local(_))
+        matches!(id, Location::Folder(..))
     }
 
     fn thumbnail(&self, image: &Location, edge: i32) -> Result<thumbnails::Pixels, String> {
@@ -162,8 +213,8 @@ struct Session {
 }
 
 impl Session {
-    fn start() -> Option<Self> {
-        let mut child = command()?
+    fn start(mut command: Command) -> Option<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -220,7 +271,10 @@ impl Session {
         }
         entries.sort_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.name.cmp(&b.name)));
         // Folder-only levels have no need for a live process.
-        let reader = entries.iter().any(|e| !e.folder).then(|| self.reader());
+        let reader = entries
+            .iter()
+            .any(|e| !e.folder)
+            .then(|| self.reader(false));
         Ok(Listing {
             reader,
             title: Path::new(&bucket.name).join(folder).display().to_string(),
@@ -231,27 +285,92 @@ impl Session {
         })
     }
 
-    fn reader(self) -> RemoteReader {
+    fn gallery(mut self, name: &str) -> io::Result<Listing<Location>> {
+        let mut entries = vec![];
+        loop {
+            let line = self.line()?;
+            if line == "end" {
+                break;
+            }
+            let fields = line.split('\t').collect::<Vec<_>>();
+            let ["file", token, file, date, other @ ..] = fields.as_slice() else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            if !hex(token, 64)
+                || !valid_name(file)
+                || fields.iter().any(|s| s.chars().any(char::is_control))
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let key = Path::new("gallery").join(token).join(file);
+            let mut keywords = vec![date.to_string()];
+            keywords.extend(
+                other
+                    .iter()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+            );
+            entries.push(Entry {
+                id: Location::Indexed(key),
+                name: file.to_string(),
+                folder: false,
+                keywords,
+            });
+        }
+        Ok(Listing {
+            title: if name.is_empty() {
+                "All Photos".into()
+            } else {
+                name.into()
+            },
+            parent: (!name.is_empty()).then(|| Location::Gallery(String::new())),
+            reader: (!entries.is_empty()).then(|| self.reader(true)),
+            entries,
+        })
+    }
+
+    fn reader(self, gallery: bool) -> RemoteReader {
         let session = Mutex::new(Some(self));
-        Arc::new(move |key| {
-            let mut slot = session.lock().map_err(|_| OFFLINE)?;
+        Arc::new(move |key, rendition| {
+            let offline = if gallery {
+                "Collection unavailable. Refresh with F5."
+            } else {
+                OFFLINE
+            };
+            let mut slot = session.lock().map_err(|_| offline)?;
             // A truncated or malformed reply invalidates the stream.
-            match slot.as_mut().ok_or(OFFLINE)?.read(key) {
+            match slot.as_mut().ok_or(offline)?.read(key, gallery, rendition) {
                 Ok(result) => result,
                 Err(_) => {
                     *slot = None;
-                    Err(OFFLINE.into())
+                    Err(offline.into())
                 }
             }
         })
     }
 
-    fn read(&mut self, key: &Path) -> io::Result<Result<Vec<u8>, String>> {
+    fn read(
+        &mut self,
+        key: &Path,
+        gallery: bool,
+        rendition: Rendition,
+    ) -> io::Result<Result<Vec<u8>, String>> {
         let token = key
             .parent()
             .and_then(Path::to_str)
             .ok_or(io::ErrorKind::InvalidData)?;
-        writeln!(self.input, "read\t{token}")?;
+        let (action, token, max) = if gallery {
+            let token = token
+                .strip_prefix("gallery/")
+                .ok_or(io::ErrorKind::InvalidData)?;
+            match rendition {
+                Rendition::Preview => ("thumb", token, 4 << 20),
+                Rendition::Original => ("read", token, 512 << 20),
+            }
+        } else {
+            ("read", token, 128 << 20)
+        };
+        writeln!(self.input, "{action}\t{token}")?;
         let line = self.line()?;
         if let Some(message) = line.strip_prefix("error\t") {
             return Ok(Err(message.to_owned()));
@@ -259,7 +378,7 @@ impl Session {
         let len = line
             .parse::<usize>()
             .ok()
-            .filter(|n| (1..=128 << 20).contains(n))
+            .filter(|n| (1..=max).contains(n))
             .ok_or(io::ErrorKind::InvalidData)?;
         let mut bytes = vec![0; len];
         self.output.read_exact(&mut bytes)?;

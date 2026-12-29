@@ -305,6 +305,33 @@ impl<S: Source> Browser<S> {
                 items.append(&button);
                 buttons.push((place.location.clone(), button));
             }
+            if group.title == "Collections" {
+                for (text, icon, action) in [
+                    (
+                        "Add this folder…",
+                        "list-add-symbolic",
+                        Self::add_folder as fn(&Rc<Self>),
+                    ),
+                    (
+                        "Manage collections…",
+                        "preferences-system-symbolic",
+                        Self::manage,
+                    ),
+                ] {
+                    let button = gtk::Button::builder()
+                        .child(&label(icon, text))
+                        .tooltip_text(text)
+                        .build();
+                    button.add_css_class("flat");
+                    let weak = Rc::downgrade(self);
+                    button.connect_clicked(move |_| {
+                        if let Some(b) = weak.upgrade() {
+                            action(&b)
+                        }
+                    });
+                    items.append(&button);
+                }
+            }
             body.append(&section);
             sidebar.groups.borrow_mut().insert(group.title, section);
         }

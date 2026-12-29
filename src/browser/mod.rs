@@ -1,5 +1,6 @@
 //! In-window, keyboard-first browser. The viewer owns the browser through
 //! the show callback. Widget signals and background work hold weak references.
+mod gallery;
 mod header;
 mod model;
 mod places;
@@ -66,7 +67,7 @@ pub(super) fn launcher(
                 });
                 Browser::mount(
                     vault::Desktop {
-                        vault: standalone && options.panel.is_none(),
+                        standalone: standalone && options.panel.is_none(),
                     },
                     Visit::new(
                         vault::Location::Local(location),
@@ -440,7 +441,19 @@ impl<S: Source> Browser<S> {
             let label = cell.last_child().and_downcast::<gtk::Label>().unwrap();
             let item = row.item().unwrap();
             let item = entry::<S::Id>(&item);
-            label.set_text(&item.name);
+            if let Some(b) = weak.upgrade()
+                && tiles
+                && b.source.is_gallery(&item.id)
+                && let Some(date) = item.keywords.first().filter(|d| !d.is_empty())
+            {
+                label.set_single_line_mode(false);
+                label.set_lines(2);
+                label.set_text(&format!("{}\n{date}", item.name));
+            } else {
+                label.set_single_line_mode(true);
+                label.set_lines(-1);
+                label.set_text(&item.name);
+            }
             let tip = if item.keywords.is_empty() {
                 item.name.clone()
             } else {
@@ -540,6 +553,7 @@ impl<S: Source> Browser<S> {
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
             use gdk::Key;
             match key {
+                Key::g | Key::G if !typing && b.source.gallery("").is_some() => b.show_gallery(""),
                 Key::F9 if b.sidebar.toggle.is_visible() => {
                     b.sidebar.toggle.set_active(!b.sidebar.toggle.is_active());
                 }
@@ -661,20 +675,30 @@ impl<S: Source> Browser<S> {
             match result.unwrap_or_else(|_| Err("Could not list this location".into())) {
                 Ok(listing) => {
                     b.location(&next.location, &listing.title);
+                    let (was_remote, was_gallery) = {
+                        let h = b.history.borrow();
+                        let id = &h.current.location;
+                        (b.source.is_remote(id), b.source.is_gallery(id))
+                    };
                     let remote = b.source.is_remote(&next.location);
-                    if remote != b.source.is_remote(&b.history.borrow().current.location) {
-                        if remote {
-                            // Local tiles or auto-preview are not a request to
-                            // download originals from a newly opened bucket.
+                    let gallery = b.source.is_gallery(&next.location);
+                    if (was_remote, was_gallery) != (remote, gallery) {
+                        if !was_remote && !was_gallery {
                             let active = [&b.list, &b.preview, &b.tiles]
                                 .into_iter()
                                 .find(|v| v.is_active());
                             b.local_view.replace(active.cloned());
+                        }
+                        if gallery {
+                            b.tiles.set_active(true);
+                            b.search
+                                .set_placeholder_text(Some("Find by name, date, camera or tag"));
+                        } else if remote {
                             b.list.set_active(true);
                             b.search.set_placeholder_text(Some("Find by name or tag"));
                         } else {
                             if let Some(view) = b.local_view.take() {
-                                view.set_active(true);
+                                view.set_active(true)
                             }
                             b.search.set_placeholder_text(Some(S::SEARCH_HINT));
                         }
@@ -751,11 +775,19 @@ impl<S: Source> Browser<S> {
     fn empty_message(&self) {
         self.message("");
         if self.selection.n_items() == 0 {
-            self.empty_label.set_text(if self.rows.n_items() == 0 {
-                "No folders or supported images"
-            } else {
-                "No matches"
-            });
+            self.empty_label.set_text(
+                if self.rows.n_items() == 0
+                    && self
+                        .source
+                        .is_gallery(&self.history.borrow().current.location)
+                {
+                    "No indexed photos. Open a folder and choose Add this folder…"
+                } else if self.rows.n_items() == 0 {
+                    "No folders or supported images"
+                } else {
+                    "No matches"
+                },
+            );
             self.empty.set_visible(true);
         }
     }
@@ -811,7 +843,11 @@ impl<S: Source> Browser<S> {
         let mut index = 0;
         // Plain text searches locate an image in the full folder. A host
         // selection is a collection in its own right.
-        let sequence: &gio::ListModel = if self.tools.subset.borrow().is_some() {
+        let sequence: &gio::ListModel = if self.tools.subset.borrow().is_some()
+            || self
+                .source
+                .is_gallery(&self.history.borrow().current.location)
+        {
             self.selection.upcast_ref()
         } else {
             self.rows.upcast_ref()
