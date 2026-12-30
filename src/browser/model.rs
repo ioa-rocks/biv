@@ -84,6 +84,7 @@ pub(super) struct Entry<I> {
     pub name: String,
     pub folder: bool,
     pub keywords: Vec<String>,
+    pub has_cached_preview: bool,
 }
 
 pub(super) fn local_trail(location: &Path) -> Vec<(PathBuf, String)> {
@@ -132,6 +133,7 @@ pub(super) fn list_files<I: Ord>(
                 name: item.file_name().to_string_lossy().into_owned(),
                 id: wrap(path),
                 keywords: Vec::new(),
+                has_cached_preview: false,
                 folder: kind.is_dir(),
             });
         }
@@ -168,6 +170,7 @@ impl Source for Collection {
                         .into_owned(),
                     keywords: Vec::new(),
                     folder: false,
+                    has_cached_preview: false,
                 })
                 .collect(),
         })

@@ -128,8 +128,13 @@ fn add(db: &Connection, name: &str, bucket: &str, dir: &str, label: &str) -> Res
 fn scan(root: &Root, path: &Path) -> Result<String> {
     let mut index = root.open(path, true)?.context("Could not enable index")?;
     let before = index.cursor()?;
-    let (items, mut catalog) = source::inventory(root)
-        .map_err(|e| anyhow::anyhow!("Source unavailable. Previous index retained. {e}"))?;
+    let (items, mut catalog) = match source::inventory(root) {
+        Ok(inventory) => inventory,
+        Err(e) => bail!(
+            "Source unavailable. Previous index retained. {e} · Saved coverage · {}",
+            coverage(&index, 0)?
+        ),
+    };
     let next = SystemTime::now()
         .duration_since(UNIX_EPOCH)?
         .as_nanos()
@@ -153,7 +158,6 @@ fn scan(root: &Root, path: &Path) -> Result<String> {
     }
     let mut cursor = String::new();
     let mut extracted = 0;
-    let mut unavailable = 0;
     let mut failed = 0;
     loop {
         let jobs = index.jobs(&cursor)?;
@@ -175,9 +179,6 @@ fn scan(root: &Root, path: &Path) -> Result<String> {
             };
             let fields = photo::fields(bytes.as_deref(), item.mtime);
             let thumb = bytes.as_deref().and_then(photo::thumbnail);
-            if thumb.is_none() {
-                unavailable += 1
-            }
             let value = Value::Text(format!("{fields}\t{}\t{}", item.path, item.tags));
             index.finish(
                 job.key,
@@ -188,8 +189,32 @@ fn scan(root: &Root, path: &Path) -> Result<String> {
         }
     }
     Ok(format!(
-        "{} photos · {extracted} processed · {unavailable} without previews · {failed} failed",
-        items.len() - failed
+        "{} · {extracted} processed · {failed} read failures",
+        coverage(&index, failed)?
+    ))
+}
+
+fn coverage(index: &Index, pending: usize) -> Result<String> {
+    let mut total = pending;
+    let mut located = 0;
+    let mut no_gps = 0;
+    let mut previews = 0;
+    index.visit_with_artifact(photo::FORMAT, |_, value, has_preview| {
+        if let Value::Text(text) = value {
+            total += 1;
+            if text.split('\t').nth(2).is_some_and(|gps| !gps.is_empty()) {
+                located += 1;
+            } else if has_preview {
+                no_gps += 1;
+            }
+            previews += usize::from(has_preview);
+        }
+        Ok(())
+    })?;
+    let unchecked = total - located - no_gps;
+    Ok(format!(
+        "{total} photos · {located} on map · {no_gps} without GPS · {unchecked} GPS unchecked · \
+         {previews} cached previews"
     ))
 }
 
@@ -198,6 +223,7 @@ struct Row {
     root: usize,
     token: String,
     text: String,
+    has_preview: bool,
 }
 
 fn gallery(path: &Path, roots: Vec<Root>, query: Option<&str>) -> Result<()> {
@@ -219,7 +245,7 @@ fn gallery(path: &Path, roots: Vec<Root>, query: Option<&str>) -> Result<()> {
             }
             continue;
         }
-        index.visit(|key, value| {
+        index.visit_with_artifact(photo::FORMAT, |key, value, has_preview| {
             let Value::Text(text) = value else {
                 return Ok(());
             };
@@ -232,6 +258,7 @@ fn gallery(path: &Path, roots: Vec<Root>, query: Option<&str>) -> Result<()> {
                 root: i,
                 token,
                 text,
+                has_preview,
             });
             Ok(())
         })?;
@@ -255,8 +282,12 @@ fn gallery(path: &Path, roots: Vec<Root>, query: Option<&str>) -> Result<()> {
         let name = file.rsplit('/').next().context("Missing filename")?;
         writeln!(
             out,
-            "file\t{}\t{name}\t{}\t{}\t{}",
-            row.token, row.text, root.name, root.label
+            "file\t{}\t{name}\t{}\t{}\t{}\t{}",
+            row.token,
+            row.text,
+            root.name,
+            root.label,
+            u8::from(row.has_preview)
         )?;
         selected.insert(row.token, (row.root, row.key));
     }

@@ -134,6 +134,13 @@ Listings and cached 320 px previews work offline. Opening an original requires
 the source and the indexed revision. Collections are read-only. Forgetting a
 folder removes its index entries and previews, leaving originals in place.
 
+**Manage collections…** reports GPS coverage and the number of cached
+previews for each folder. **Map** shows GPS coverage for the current search.
+A photo with a saved preview and no extracted coordinates counts as
+**without GPS**. If neither is available, the count is **GPS unchecked**.
+Rescan after Vault originals become available locally. If a source is
+unreachable when the rescan starts, the report includes its saved coverage.
+
 **Privacy** — Adding a folder saves names, metadata including GPS, search
 terms and previews **unencrypted** on this device, even for sealed Vault
 photos. The default private database is `$XDG_DATA_HOME/biv/collections.sqlite`

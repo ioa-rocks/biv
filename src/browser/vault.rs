@@ -263,6 +263,7 @@ impl Session {
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             };
             entries.push(Entry {
+                has_cached_preview: false,
                 folder: matches!(id, Location::Folder(..)),
                 id,
                 name: name.into(),
@@ -303,6 +304,13 @@ impl Session {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let key = Path::new("gallery").join(token).join(file);
+            let (other, has_cached_preview) = match other {
+                [metadata @ .., flag @ ("0" | "1")] if metadata.len() == 4 => {
+                    (metadata, *flag == "1")
+                }
+                // Earlier helpers didn't report whether a preview was saved.
+                _ => (other, false),
+            };
             // Keep the first three metadata slots stable, even when absent.
             // Never interpret a camera name or a Vault tag as coordinates.
             let mut keywords = vec![date.to_string(), camera.to_string(), gps.to_string()];
@@ -313,6 +321,7 @@ impl Session {
                     .map(|s| s.to_string()),
             );
             entries.push(Entry {
+                has_cached_preview,
                 id: Location::Indexed(key),
                 name: file.to_string(),
                 folder: false,

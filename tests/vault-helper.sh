@@ -8,6 +8,7 @@ if [ "${2:-}" = buckets ]; then
     printf '%064d\tAlpha\n%064d\tBeta\n' 1 2
     exit
 fi
+catalog=
 while IFS="$(printf '\t')" read -r action id folder; do
     test ! -f "$state/offline"
     case "$action" in
@@ -20,10 +21,19 @@ while IFS="$(printf '\t')" read -r action id folder; do
                 printf 'file\t%s/%032d/%064d\tsame.jpg\tBlossom\n' "$id" 5 6
             fi
             echo end ;;
+        catalog)
+            catalog=1
+            size=$(wc -c < test/flower.jpg)
+            printf 'file\t%s/%032d/%064d\t%s\tTrip/remote.jpg\tBlossom\n' "$id" 7 8 "$size"
+            echo end ;;
         read)
-            echo "$id" >> "$state/reads"
-            wc -c < test/flower.jpg
-            cat test/flower.jpg ;;
+            if [ -n "$catalog" ] && [ ! -f "$state/held" ]; then
+                printf 'error\tOriginal not held\n'
+            else
+                echo "$id" >> "$state/reads"
+                wc -c < test/flower.jpg
+                cat test/flower.jpg
+            fi ;;
         *) exit 1 ;;
     esac
 done

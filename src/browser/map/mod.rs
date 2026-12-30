@@ -10,7 +10,8 @@ use world::World;
 #[derive(Default)]
 struct Scene {
     world: Option<World>,
-    total: u32,
+    no_gps: usize,
+    gps_unchecked: usize,
     view: Option<View>,
     points: Vec<Point>,
     keys: Vec<BrowserImage>,
@@ -193,8 +194,19 @@ impl Panel {
         let scene = self.scene.borrow();
         let text = match selected {
             Some(n) => format!("{n} selected"),
-            None if scene.points.is_empty() => "No GPS data in these photos".into(),
-            None => format!("{} of {} on map", scene.points.len(), scene.total),
+            None if scene.points.is_empty() && scene.no_gps == 0 && scene.gps_unchecked == 0 => {
+                "No matching photos".into()
+            }
+            None => {
+                let mut text = format!("{} on map", scene.points.len());
+                if scene.no_gps > 0 {
+                    text.push_str(&format!(" · {} without GPS", scene.no_gps));
+                }
+                if scene.gps_unchecked > 0 {
+                    text.push_str(&format!(" · {} GPS unchecked", scene.gps_unchecked));
+                }
+                text
+            }
         };
         self.clear.set_visible(selected.is_some());
         self.summary.set_text(&text);
@@ -315,14 +327,19 @@ impl<S: Source> Browser<S> {
         scene.keys.clear();
         scene.pins.clear();
         scene.view = None;
+        scene.no_gps = 0;
+        scene.gps_unchecked = 0;
         for object in self.selection.iter::<glib::Object>().flatten() {
             let photo = entry::<S::Id>(&object);
             if let Some(point) = photo.keywords.get(2).and_then(|s| Point::parse(s)) {
                 scene.points.push(point);
                 scene.keys.push(self.source.image(&photo.id));
+            } else if photo.has_cached_preview {
+                scene.no_gps += 1;
+            } else {
+                scene.gps_unchecked += 1;
             }
         }
-        scene.total = self.selection.n_items();
         drop(scene);
         panel.update_summary(None);
         self.map_selection();

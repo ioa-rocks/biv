@@ -53,6 +53,7 @@ impl Source for Tree {
                 None => folder.join(&name),
             };
             entries.push(Entry {
+                has_cached_preview: false,
                 id,
                 name,
                 keywords,

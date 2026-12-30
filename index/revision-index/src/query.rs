@@ -24,10 +24,31 @@ fn key(row: &Row<'_>) -> rusqlite::Result<Key> {
 impl Index {
     /// Iterate stored metadata without opening objects or reading artifacts.
     pub fn visit(&self, mut visit: impl FnMut(Key, Value) -> Result<()>) -> Result<()> {
+        self.visit_rows(None, |key, value, _| visit(key, value))
+    }
+
+    /// Include whether each record has an artifact of this format, without loading its bytes.
+    pub fn visit_with_artifact(
+        &self,
+        format: &str,
+        visit: impl FnMut(Key, Value, bool) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_rows(Some(format), visit)
+    }
+
+    fn visit_rows(
+        &self,
+        format: Option<&str>,
+        mut visit: impl FnMut(Key, Value, bool) -> Result<()>,
+    ) -> Result<()> {
         let mut stmt = self.db.prepare(
-            "SELECT object,revision,value,x,y FROM records WHERE field=?1 ORDER BY object",
+            "SELECT r.object,r.revision,r.value,r.x,r.y,
+             ?2 IS NOT NULL AND EXISTS(
+                 SELECT 1 FROM artifacts a WHERE a.field=r.field AND a.object=r.object
+                 AND a.revision=r.revision AND a.format=?2
+             ) FROM records r WHERE r.field=?1 ORDER BY r.object",
         )?;
-        let mut rows = stmt.query([self.id])?;
+        let mut rows = stmt.query(params![self.id, format])?;
         while let Some(row) = rows.next()? {
             let value = if let Some(text) = row.get(2)? {
                 Value::Text(text)
@@ -36,7 +57,7 @@ impl Index {
             } else {
                 Value::Missing
             };
-            visit(key(row)?, value)?;
+            visit(key(row)?, value, row.get(5)?)?;
         }
         Ok(())
     }

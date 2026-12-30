@@ -597,7 +597,7 @@ fn vault_round_trip() {
             .next_sibling()
             .and_downcast::<gtk::DrawingArea>()
             .unwrap();
-        wait_until(|| canvas.width() > 0 && summary.text() == "1 of 4 on map");
+        wait_until(|| canvas.width() > 0 && summary.text() == "1 on map · 3 without GPS");
         let drag = canvas
             .observe_controllers()
             .iter::<glib::Object>()
@@ -634,9 +634,9 @@ fn vault_round_trip() {
             .and_downcast::<gtk::SearchEntry>()
             .unwrap();
         search.set_text("a.jpg");
-        wait_until(|| summary.text() == "No GPS data in these photos");
+        wait_until(|| summary.text() == "0 on map · 1 without GPS");
         search.set_text("Trip");
-        wait_until(|| summary.text() == "1 of 1 on map");
+        wait_until(|| summary.text() == "1 on map");
         wait_rows(1);
         open(0);
         wait_until(|| info.text().starts_with("rose.jpg"));
@@ -650,6 +650,57 @@ fn vault_round_trip() {
         assert_eq!(rows.selected(), 3);
         key(&stack, Key::g, plain);
         wait_until(|| has_thumbnail(grid.upcast_ref()));
+
+        let index = |args: &[&str]| {
+            Command::new(env::var_os("BIV_INDEX_HELPER").unwrap())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let report = || {
+            let output = index(&["roots"]);
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        fs::remove_file(root.join("offline")).unwrap();
+        let bucket = format!("{:064}", 1);
+        assert!(
+            index(&["add-vault", "Photos", &bucket, "Trip", "Alpha"])
+                .status
+                .success()
+        );
+        assert!(report().contains("1 photos · 0 on map · 0 without GPS · 1 GPS unchecked"));
+        key(&stack, Key::F5, plain);
+        wait_rows(5);
+        key(&stack, Key::m, plain);
+        let summary = split(&stack)
+            .end_child()
+            .unwrap()
+            .first_child()
+            .unwrap()
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        wait_until(|| summary.text() == "1 on map · 3 without GPS · 1 GPS unchecked");
+
+        fs::write(root.join("held"), []).unwrap();
+        assert!(index(&["scan", "2"]).status.success());
+        assert!(report().contains("1 photos · 0 on map · 1 without GPS · 0 GPS unchecked"));
+        fs::write(root.join("offline"), []).unwrap();
+        assert!(!index(&["scan", "2"]).status.success());
+        let saved = report();
+        assert!(saved.contains("Previous index retained"));
+        assert!(saved.contains("Saved coverage · 1 photos · 0 on map · 1 without GPS"));
+        let prior_reads = reads();
+        key(&stack, Key::F5, plain);
+        wait_until(|| summary.text() == "1 on map · 4 without GPS");
+        key(&stack, Key::l, plain);
+        search.set_text("remote.jpg");
+        wait_rows(1);
+        wait_until(|| has_thumbnail(grid.upcast_ref()));
+        assert_eq!(reads(), prior_reads);
+        key(&stack, Key::Escape, plain);
+        key(&stack, Key::m, plain);
         key(&stack, Key::Left, alt);
         wait_until(|| preview(&stack).is_mapped());
         wait_rows(4);
