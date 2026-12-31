@@ -22,9 +22,9 @@ pub(super) enum Target {
     Vault(String, String, String),
 }
 
-fn query(command: &str) -> Result<String, String> {
+fn query(command: &[&str]) -> Result<String, String> {
     let out = Command::new(helper()?)
-        .arg(command)
+        .args(command)
         .output()
         .map_err(|_| MISSING.to_owned())?;
     if !out.status.success() {
@@ -40,7 +40,7 @@ pub(super) fn saved_names() -> Result<Vec<String>, String> {
     if !base.join("collections.sqlite").exists() && !base.join("index-dir").exists() {
         return Ok(Vec::new());
     }
-    Ok(query("names")?.lines().map(str::to_owned).collect())
+    Ok(query(&["names"])?.lines().map(str::to_owned).collect())
 }
 
 fn note(text: &str) -> gtk::Label {
@@ -167,12 +167,16 @@ impl<S: Source> Browser<S> {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(|| {
-                let setup = query("setup")?;
+                let setup = query(&["setup"])?;
                 let (editable, path) = setup
                     .trim_end()
                     .split_once('\t')
                     .ok_or("Update biv-index to configure collections.")?;
-                Ok::<_, String>((path.to_owned(), editable == "1", query("roots")?))
+                Ok::<_, String>((
+                    path.to_owned(),
+                    editable == "1",
+                    query(&["roots", "--status"])?,
+                ))
             })
             .await;
             let Some(b) = weak.upgrade() else { return };
@@ -339,11 +343,14 @@ impl<S: Source> Browser<S> {
         d.set_default_width(560);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 10);
         let mut previous = "";
+        let mut busy = false;
         for line in rows.lines() {
             let parts = line.split('\t').collect::<Vec<_>>();
-            let [id, name, label, report] = parts.as_slice() else {
+            let [id, name, label, report, state @ ..] = parts.as_slice() else {
                 continue;
             };
+            busy |= state == ["busy"];
+            let resume = state == ["resume"];
             if previous != *name {
                 let group = gtk::Box::new(gtk::Orientation::Horizontal, 10);
                 let title = heading(name);
@@ -375,8 +382,16 @@ impl<S: Source> Browser<S> {
             row.append(&note(report));
             let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             buttons.set_halign(gtk::Align::End);
-            for (text, rescan) in [("Rescan", true), ("Forget…", false)] {
+            let scan_label = if resume { "Resume" } else { "Rescan" };
+            for (text, scan) in [(scan_label, true), ("Forget…", false)] {
                 let button = gtk::Button::with_label(text);
+                button.set_sensitive(!busy);
+                if scan && resume {
+                    button.add_css_class("suggested-action");
+                    button.set_tooltip_text(Some(
+                        "Check for changes and continue indexing unfinished photos",
+                    ));
+                }
                 let (id, name, label) = (id.to_string(), name.to_string(), label.to_string());
                 let weak = Rc::downgrade(self);
                 let dialog = d.downgrade();
@@ -384,7 +399,7 @@ impl<S: Source> Browser<S> {
                     let (Some(b), Some(d)) = (weak.upgrade(), dialog.upgrade()) else {
                         return;
                     };
-                    if rescan {
+                    if scan {
                         b.update_collection(vec!["scan".into(), id.clone()], Some(name.clone()))
                     } else {
                         b.confirm_forget(&id, &label)
@@ -395,6 +410,9 @@ impl<S: Source> Browser<S> {
             }
             row.append(&buttons);
             list.append(&gtk::Frame::builder().child(&row).build());
+        }
+        if busy {
+            body.append(&note("A collection update is running. Reopen this dialog after it finishes to make changes."));
         }
         body.append(
             &gtk::ScrolledWindow::builder()
@@ -416,6 +434,7 @@ impl<S: Source> Browser<S> {
                 .build(),
         );
         let add = actions(&d, &body, "Close", Some("Add folder…")).unwrap();
+        add.set_sensitive(!busy);
         let weak = Rc::downgrade(self);
         let dialog = d.downgrade();
         add.connect_clicked(move |_| {
@@ -481,7 +500,7 @@ impl<S: Source> Browser<S> {
         body.append(&bar);
         if open.is_some() {
             body.append(&note(
-                "You can keep browsing. Use Rescan in Manage collections to resume a stopped scan.",
+                "You can keep browsing. Stop saves your progress. Choose Resume in Manage collections to continue later.",
             ));
         }
         actions(&progress, &body, "Stop", None);
@@ -544,7 +563,7 @@ impl<S: Source> Browser<S> {
                 }
                 Ok(()) if stopped.get() => {
                     let notice = if open.is_some() {
-                        "Scan stopped. Resume with Rescan in Manage collections."
+                        "Scan stopped. Choose Resume in Manage collections to continue."
                     } else {
                         "Update stopped."
                     };

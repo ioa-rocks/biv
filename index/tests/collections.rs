@@ -146,6 +146,42 @@ fn local_collection_is_opt_in_incremental_and_scoped() {
 }
 
 #[test]
+fn stopped_scans_resume_pending_work_and_completed_scans_offer_rescan() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let photos = temp.path().join("photos");
+    fs::create_dir(&photos).unwrap();
+    for name in ["a.jpg", "b.jpg"] {
+        fs::write(photos.join(name), PHOTO).unwrap();
+    }
+    run(&data, &["add", "Gallery", photos.to_str().unwrap()]);
+    let status = || run(&data, &["roots", "--status"]);
+    assert!(status().ends_with("\trescan\n"));
+
+    // Model a stop after one of two jobs, without racing the thumbnail worker.
+    let path = data.join("collections.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "UPDATE roots SET report='Scan in progress or interrupted · Rescan to resume';
+         INSERT INTO pending SELECT field,object,revision,0 FROM records LIMIT 1;
+         DELETE FROM artifacts WHERE object IN (SELECT object FROM pending);
+         DELETE FROM records WHERE object IN (SELECT object FROM pending);",
+    )
+    .unwrap();
+    assert!(status().contains("Scan stopped · 1 pending\tresume"));
+    db.execute("UPDATE roots SET report=''", []).unwrap();
+    drop(db);
+    let writer = fs::File::open(path).unwrap();
+    writer.try_lock().unwrap();
+    assert!(status().ends_with("\tbusy\n"));
+    drop(writer);
+    assert!(status().contains("Scan stopped · 1 pending\tresume"));
+    assert!(run(&data, &["scan", "1"]).contains("1 processed"));
+    assert!(status().ends_with("\trescan\n"));
+    assert!(run(&data, &["scan", "1"]).contains("0 processed"));
+}
+
+#[test]
 fn disconnected_sources_keep_previews_and_changed_files_require_rescan() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");

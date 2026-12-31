@@ -29,6 +29,15 @@ struct Root {
 }
 
 impl Root {
+    fn unfinished(&self) -> bool {
+        // An empty report means the scan hasn't committed its final report.
+        // Also recognize folders interrupted by earlier versions of BIV.
+        matches!(
+            self.report.as_str(),
+            "" | "Not scanned yet" | "Scan in progress or interrupted · Rescan to resume"
+        )
+    }
+
     fn vault(&self) -> bool {
         !self.bucket.is_empty()
     }
@@ -176,7 +185,7 @@ fn add(
             );
         }
     }
-    db.execute("INSERT INTO roots(name,bucket,path,identity,label,recursive,report) VALUES(?,?,?,?,?,?,'Not scanned yet')",params![name,bucket,dir,identity,label,recursive])?;
+    db.execute("INSERT INTO roots(name,bucket,path,identity,label,recursive,report) VALUES(?,?,?,?,?,?,'')",params![name,bucket,dir,identity,label,recursive])?;
     Ok(db.last_insert_rowid())
 }
 
@@ -581,16 +590,48 @@ fn run(args: &[String], progress: bool) -> Result<()> {
             return Ok(());
         }
         "roots" => {
+            let status = args.get(1).is_some_and(|s| s == "--status");
+            // All folders share the writer lock. Never offer Resume while a
+            // scan is still running, even if it belongs to another window.
+            let busy = match file.try_lock_shared() {
+                Ok(()) => {
+                    file.unlock()?;
+                    false
+                }
+                Err(fs::TryLockError::WouldBlock) => true,
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            };
             for root in roots(&db)? {
                 let scope = if root.recursive {
                     "Includes subfolders"
                 } else {
                     "This folder only"
                 };
-                println!(
-                    "{}\t{}\t{}\t{} · {}",
-                    root.id, root.name, root.label, scope, root.report
+                let (action, report) = if root.unfinished() {
+                    let pending = match root.open(&path, false)? {
+                        Some(index) => index.pending_count()?,
+                        None => 0,
+                    };
+                    let mut report = String::from(if busy {
+                        "Scan unfinished"
+                    } else {
+                        "Scan stopped"
+                    });
+                    if pending > 0 {
+                        report.push_str(&format!(" · {pending} pending"));
+                    }
+                    ("resume", report)
+                } else {
+                    ("rescan", root.report)
+                };
+                print!(
+                    "{}\t{}\t{}\t{scope} · {report}",
+                    root.id, root.name, root.label
                 );
+                if status {
+                    print!("\t{}", if busy { "busy" } else { action });
+                }
+                println!();
             }
             return Ok(());
         }
@@ -621,10 +662,7 @@ fn run(args: &[String], progress: bool) -> Result<()> {
         db.execute("DELETE FROM roots WHERE id=?", [id])?;
         return Ok(());
     }
-    db.execute(
-        "UPDATE roots SET report='Scan in progress or interrupted · Rescan to resume' WHERE id=?",
-        [id],
-    )?;
+    db.execute("UPDATE roots SET report='' WHERE id=?", [id])?;
     let vips = libvips::VipsApp::new("biv-index", false).map_err(|e| anyhow::anyhow!("{e}"))?;
     vips.concurrency_set(1);
     vips.cache_set_max(0);

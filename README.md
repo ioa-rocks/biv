@@ -126,7 +126,10 @@ indexing or creates a database.
    **Add and scan** reads photos, including on mounted network shares.
    Local scans skip hidden entries, symbolic links and other filesystems.
    After finding the files, BIV shows progress for photos that need processing.
-   **Stop** keeps completed entries. Resume with **Rescan** in **Manage collections…**.
+   **Stop** keeps completed entries. In **Manage collections…**, choose
+   **Resume** beside a stopped folder, even after restarting BIV. It checks
+   the folder for changes and skips photos already indexed and unchanged.
+   Once the scan finishes, the button changes to **Rescan**.
 2. Select a named collection below **All Photos** in the sidebar, or press
    **G** to browse all collections together. Names appear as soon as a folder
    is registered, even if you stop the scan. **F5** refreshes the sidebar
