@@ -212,6 +212,12 @@ fn folder_and_collection_round_trips() {
     assert_eq!(rows.selected(), 1);
     assert!(grid.max_columns() > 1);
     key(&stack, Key::Escape, plain);
+    assert_eq!(stack.visible_child_name().as_deref(), Some("browser"));
+    assert_eq!(rows.selected(), 1);
+    find_button(header.upcast_ref(), "Return to image")
+        .unwrap()
+        .emit_clicked();
+    assert_eq!(stack.visible_child_name().as_deref(), Some("viewer"));
     key(&stack, Key::Escape, plain);
     assert!(header.title_widget().is_none());
     assert_eq!(window.child().unwrap(), original);
@@ -254,7 +260,8 @@ fn folder_and_collection_round_trips() {
     assert!(!picture.is_mapped());
     assert!(picture.paintable().is_none());
     key(&stack, Key::Escape, plain);
-    key(&stack, Key::Escape, plain);
+    assert_eq!(stack.visible_child_name().as_deref(), Some("browser"));
+    key(&stack, Key::q, plain);
     assert!(header.title_widget().is_none());
     assert_eq!(window.child().unwrap(), original);
     assert!(navigation(&window).is_none());
@@ -287,7 +294,8 @@ fn folder_and_collection_round_trips() {
     assert!(!workspace(&stack).first_child().unwrap().is_mapped());
     assert!(rx.try_recv().is_err());
     key(&stack, Key::Escape, plain);
-    key(&stack, Key::Escape, plain);
+    assert_eq!(stack.visible_child_name().as_deref(), Some("browser"));
+    key(&stack, Key::q, plain);
     assert_eq!(header.title_widget().unwrap(), custom);
     assert_eq!(window.child().unwrap(), original);
     assert!(navigation(&window).is_none());
@@ -736,6 +744,9 @@ fn vault_round_trip() {
         assert!(grid.is_mapped());
         click.emit_by_name::<()>("pressed", &[&2i32, &10f64, &10f64]);
         assert!(viewer.is_mapped());
+        key(&stack, Key::Escape, plain);
+        assert!(preview(&stack).is_mapped());
+        assert_eq!(rows.selected(), selected);
         key(&stack, Key::Escape, plain);
         assert!(preview(&stack).is_mapped());
         assert_eq!(rows.selected(), selected);

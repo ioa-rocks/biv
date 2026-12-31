@@ -427,7 +427,7 @@ impl<S: Source> Browser<S> {
                 let v = viewer.borrow();
                 if !v.paths.is_empty() {
                     close.set_icon_name("image-x-generic-symbolic");
-                    close.set_tooltip_text(Some("Return to image (Esc)"));
+                    close.set_tooltip_text(Some("Return to image"));
                 } else if v.window.titlebar().is_some() {
                     close.set_label("Library");
                     close.set_tooltip_text(Some("Return to library (Esc)"));
@@ -677,7 +677,6 @@ impl<S: Source> Browser<S> {
                     b.search.set_text("");
                     b.focus_grid();
                 }
-                Key::Escape => b.dismiss(),
                 Key::Left | Key::Right | Key::Up if alt => b.travel(key),
                 Key::Up | Key::Down if typing => b.focus_grid(),
                 Key::Return | Key::KP_Enter if typing => b.open(b.selection.selected()),
@@ -701,9 +700,13 @@ impl<S: Source> Browser<S> {
                         show_help(&v.borrow().window);
                     }
                 }
-                Key::q => {
+                Key::q | Key::Escape => {
                     if let Some(v) = b.viewer.upgrade() {
-                        (v.borrow().leave)();
+                        let v = v.borrow();
+                        // Escape can leave a folder launch, but never reopen an image.
+                        if key == Key::q || v.paths.is_empty() {
+                            (v.leave)();
+                        }
                     }
                 }
                 Key::f | Key::F => {

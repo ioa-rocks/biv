@@ -80,7 +80,10 @@ to start in its folder with that file selected.
 - **Enter** from an opened image returns to the original browser selection,
   including its search and view mode, even after paging through other images.
   In standalone BIV, **Escape** also returns from a browser-opened image.
-  In the browser, Escape clears search first, then dismisses the browser.
+  In the browser, **Escape** clears search or a map selection. After viewing
+  a photo, pressing Escape again keeps you in the browser. Use **Enter** to
+  open the selection or **Return to image** to resume the last photo.
+  If no image has been opened, Escape still closes the browser.
   **Q** quits when outside the search field.
 
 The header provides navigation, clickable parent folders, search and view

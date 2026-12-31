@@ -1712,7 +1712,8 @@ fn show_help(parent: &gtk::ApplicationWindow) {
         ("All Photos / photo map", "G / M in a gallery"),
         ("Focus / toggle places", "F6 / F9"),
         ("Open this help", "H"),
-        ("Back or quit", "Q or Escape"),
+        ("Back or quit", "Q"),
+        ("Back from image / clear search", "Escape"),
     ];
 
     let grid = gtk::Grid::builder()
