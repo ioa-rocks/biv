@@ -1,5 +1,5 @@
-//! Explicit collection actions. Reading a folder or constructing the sidebar
-//! never starts biv-index, opens SQLite or opts a source in.
+//! Only the optional helper opens SQLite. Sidebar discovery reads saved names
+//! on a worker and never scans a photo folder.
 use super::*;
 use std::{ffi::OsStr, process::Command};
 
@@ -33,6 +33,16 @@ fn query(command: &str) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|_| "Invalid index response".into())
 }
 
+pub(super) fn saved_names() -> Result<Vec<String>, String> {
+    let base = env::var_os("BIV_INDEX_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| glib::user_data_dir().join("biv"));
+    if !base.join("collections.sqlite").exists() && !base.join("index-dir").exists() {
+        return Ok(Vec::new());
+    }
+    Ok(query("names")?.lines().map(str::to_owned).collect())
+}
+
 fn note(text: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)
@@ -40,8 +50,41 @@ fn note(text: &str) -> gtk::Label {
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .max_width_chars(58)
-        .selectable(true)
         .build()
+}
+
+fn heading(text: &str) -> gtk::Label {
+    let label = note(text);
+    label.add_css_class("heading");
+    label
+}
+
+fn folder_picker(parent: &gtk::Window, title: &str, chosen: impl FnOnce(String) + 'static) {
+    let picker = gtk::FileDialog::builder().title(title).modal(true).build();
+    let window = parent.clone();
+    picker.select_folder(Some(parent), gio::Cancellable::NONE, move |result| {
+        let error = match result {
+            Ok(file) => match file
+                .path()
+                .and_then(|path| path.into_os_string().into_string().ok())
+            {
+                Some(path) => return chosen(path),
+                None => "Choose a mounted folder with a UTF-8 path.".to_owned(),
+            },
+            Err(e)
+                if e.matches(gtk::DialogError::Dismissed)
+                    || e.matches(gtk::DialogError::Cancelled) =>
+            {
+                return;
+            }
+            Err(e) => e.to_string(),
+        };
+        gtk::AlertDialog::builder()
+            .message("Could not select folder")
+            .detail(error)
+            .build()
+            .show(Some(&window));
+    });
 }
 
 fn dialog(window: &gtk::ApplicationWindow, title: &str) -> (gtk::Window, gtk::Box) {
@@ -52,6 +95,7 @@ fn dialog(window: &gtk::ApplicationWindow, title: &str) -> (gtk::Window, gtk::Bo
         .destroy_with_parent(true)
         .default_width(500)
         .build();
+    dialog.set_titlebar(Some(&gtk::HeaderBar::new()));
     let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
     dialog.set_child(Some(&body));
     body.set_margin_top(18);
@@ -109,63 +153,177 @@ impl<S: Source> Browser<S> {
     }
 
     pub(super) fn add_folder(self: &Rc<Self>) {
-        if self.loading.get() {
-            return;
-        }
-        let Some(target) = self
+        self.collection_dialog(false);
+    }
+
+    pub(super) fn manage(self: &Rc<Self>) {
+        self.collection_dialog(true);
+    }
+
+    fn collection_dialog(self: &Rc<Self>, manage: bool) {
+        let target = self
             .source
-            .index_target(&self.history.borrow().current.location)
-        else {
-            self.message("Open the folder or Vault bucket you want to add first.");
-            return;
-        };
+            .index_target(&self.history.borrow().current.location);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(|| {
+                let setup = query("setup")?;
+                let (editable, path) = setup
+                    .trim_end()
+                    .split_once('\t')
+                    .ok_or("Update biv-index to configure collections.")?;
+                Ok::<_, String>((path.to_owned(), editable == "1", query("roots")?))
+            })
+            .await;
+            let Some(b) = weak.upgrade() else { return };
+            match result {
+                Ok(Ok((path, _, rows))) if manage && !rows.is_empty() => {
+                    b.root_dialog(&path, &rows)
+                }
+                Ok(Ok((path, editable, rows))) => b.setup(target, &path, editable, rows.is_empty()),
+                Ok(Err(e)) => b.message(&e),
+                Err(_) => b.message(MISSING),
+            }
+        });
+    }
+
+    fn setup(self: &Rc<Self>, target: Option<Target>, index: &str, editable: bool, first: bool) {
         let Some(v) = self.viewer.upgrade() else {
             return;
         };
-        let (d, body) = dialog(&v.borrow().window, "Add folder to collection");
-        let label = match &target {
-            Target::Folder(dir) => dir.clone(),
-            Target::Vault(_, folder, name) => format!("Vault · {name}/{folder}"),
+        let title = if first {
+            "Set up photo indexing"
+        } else {
+            "Add folder to collection"
         };
-        let path = note(&label);
-        path.add_css_class("heading");
-        body.append(&path);
-        body.append(&note("Include subfolders. Save names, dates, camera details, GPS and small previews unencrypted on this device. Originals stay in place."));
-        body.append(&note(match &target {
-            Target::Folder(_)=>"Hidden entries and symbolic links are skipped. Scanning a network folder reads photos over the network.",
-            Target::Vault(..)=>"Only locally available originals are scanned. Other photos are listed by name and tag until a later rescan.",
-        }));
-        body.append(&note(
-            "Collection name · type an existing name to add another folder",
-        ));
+        let (d, body) = dialog(&v.borrow().window, title);
+        body.append(&heading("Photo folder"));
+        let folder = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let source = match &target {
+            Some(Target::Folder(dir)) => dir.clone(),
+            Some(Target::Vault(_, path, name)) => format!("Vault · {name}/{path}"),
+            None => String::new(),
+        };
+        let path = note(&source);
+        path.set_hexpand(true);
+        folder.append(&gtk::Image::from_icon_name("folder-pictures-symbolic"));
+        let placeholder = note("No folder selected");
+        placeholder.set_hexpand(true);
+        placeholder.set_visible(source.is_empty());
+        path.set_visible(!source.is_empty());
+        folder.append(&placeholder);
+        folder.append(&path);
+        let choose = gtk::Button::with_label("Choose folder…");
+        choose.set_valign(gtk::Align::Center);
+        if !matches!(target, Some(Target::Vault(..))) {
+            folder.append(&choose);
+        }
+        body.append(&folder);
+        let recursive = gtk::CheckButton::with_label("Include subfolders");
+        recursive.set_active(true);
+        body.append(&recursive);
+        body.append(&heading("Collection name"));
         let name = gtk::Entry::builder()
             .text("Photos")
             .activates_default(true)
             .build();
         body.append(&name);
+        if !first {
+            body.append(&note("Use an existing name to combine folders."));
+        }
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        body.append(&heading("Local index"));
+        let storage = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        storage.append(&gtk::Image::from_icon_name("drive-harddisk-symbolic"));
+        let location = note(index);
+        location.set_hexpand(true);
+        storage.append(&location);
+        let store_in = Rc::new(RefCell::new(None));
+        if editable {
+            let change = gtk::Button::with_label("Change…");
+            change.set_valign(gtk::Align::Center);
+            let dialog = d.downgrade();
+            let selected = store_in.clone();
+            change.connect_clicked(move |_| {
+                if let Some(d) = dialog.upgrade() {
+                    let label = location.clone();
+                    let selected = selected.clone();
+                    folder_picker(&d, "Choose where to store the index", move |dir| {
+                        label.set_text(
+                            &Path::new(&dir)
+                                .join("biv/collections.sqlite")
+                                .display()
+                                .to_string(),
+                        );
+                        selected.replace(Some(dir));
+                    });
+                }
+            });
+            storage.append(&change);
+        }
+        body.append(&storage);
+        body.append(&note("BIV saves names, dates, camera details, GPS and previews here unencrypted. Use Rescan in Manage collections to pick up changes."));
+        body.append(&note(match &target {
+            Some(Target::Vault(..)) => {
+                "Only locally available originals are scanned. Rescan later to fill gaps."
+            }
+            _ => "Scanning reads photos on network shares too. Originals stay in place.",
+        }));
         let accept = actions(&d, &body, "Cancel", Some("Add and scan")).unwrap();
         accept.add_css_class("suggested-action");
         d.set_default_widget(Some(&accept));
-        name.grab_focus();
-        name.select_region(0, -1);
         let weak = Rc::downgrade(self);
+        let dialog = d.downgrade();
+        let folder_label = path.clone();
+        choose.connect_clicked(move |_| {
+            if let Some(d) = dialog.upgrade() {
+                let label = folder_label.clone();
+                let placeholder = placeholder.clone();
+                folder_picker(&d, "Choose photo folder", move |dir| {
+                    placeholder.set_visible(false);
+                    label.set_text(&dir);
+                    label.set_visible(true);
+                });
+            }
+        });
+        let accept_button = accept.downgrade();
+        let folder_name = path.downgrade();
+        let collection_name = name.downgrade();
+        let validate = move || {
+            if let (Some(button), Some(path), Some(name)) = (
+                accept_button.upgrade(),
+                folder_name.upgrade(),
+                collection_name.upgrade(),
+            ) {
+                let text = name.text();
+                let collection = text.trim();
+                button.set_sensitive(!path.text().is_empty() && !collection.is_empty());
+            }
+        };
+        validate();
+        let validate_folder = validate.clone();
+        path.connect_label_notify(move |_| validate_folder());
+        name.connect_changed(move |_| validate());
         let dialog = d.downgrade();
         accept.connect_clicked(move |_| {
             if let (Some(d), Some(b)) = (dialog.upgrade(), weak.upgrade()) {
                 let collection = name.text().trim().to_owned();
-                if collection.is_empty() {
-                    return;
-                }
-                let args = match &target {
-                    Target::Folder(path) => vec!["add".into(), collection.clone(), path.clone()],
-                    Target::Vault(bucket, path, title) => vec![
+                let mut args = match &target {
+                    Some(Target::Vault(bucket, dir, title)) => vec![
                         "add-vault".into(),
                         collection.clone(),
                         bucket.clone(),
-                        path.clone(),
+                        dir.clone(),
                         title.clone(),
                     ],
+                    _ => vec!["add".into(), collection.clone(), path.text().to_string()],
                 };
+                if !recursive.is_active() {
+                    args.push("--folder-only".into());
+                }
+                if let Some(dir) = store_in.borrow().as_ref() {
+                    args.extend(["--store-in".into(), dir.clone()]);
+                }
                 b.update_collection(args, Some(collection));
                 d.close();
             }
@@ -173,83 +331,99 @@ impl<S: Source> Browser<S> {
         d.present();
     }
 
-    pub(super) fn manage(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let result =
-                gio::spawn_blocking(|| Ok::<_, String>((query("path")?, query("roots")?))).await;
-            let Some(b) = weak.upgrade() else { return };
-            match result {
-                Ok(Ok((path, rows))) => b.root_dialog(path.trim(), &rows),
-                Ok(Err(e)) => b.message(&e),
-                Err(_) => b.message(MISSING),
-            }
-        });
-    }
-
     fn root_dialog(self: &Rc<Self>, path: &str, rows: &str) {
         let Some(v) = self.viewer.upgrade() else {
             return;
         };
         let (d, body) = dialog(&v.borrow().window, "Manage collections");
-        body.append(&note(&format!("Local index\n{path}")));
-        body.append(&note("Forget removes the saved metadata and previews for that folder. Original files are never deleted."));
-        if rows.is_empty() {
-            body.append(&note(
-                "No indexed folders. Open a folder and choose Add this folder… in Collections.",
-            ));
-        } else {
-            let list = gtk::Box::new(gtk::Orientation::Vertical, 10);
-            for line in rows.lines() {
-                let parts = line.split('\t').collect::<Vec<_>>();
-                let [id, name, label, report] = parts.as_slice() else {
-                    continue;
-                };
-                let title = note(name);
-                title.add_css_class("heading");
-                list.append(&title);
-                list.append(&note(label));
-                let detail = note(report);
-                detail.add_css_class("dim-label");
-                list.append(&detail);
-                let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                for (text, op) in [
-                    ("Open collection", "open"),
-                    ("Rescan", "scan"),
-                    ("Forget…", "forget"),
-                ] {
-                    let button = gtk::Button::with_label(text);
-                    let (id, name, label) = (id.to_string(), name.to_string(), label.to_string());
-                    let weak = Rc::downgrade(self);
-                    let dialog = d.downgrade();
-                    button.connect_clicked(move |_| {
-                        let (Some(b), Some(d)) = (weak.upgrade(), dialog.upgrade()) else {
-                            return;
-                        };
-                        match op {
-                            "open" => b.show_gallery(&name),
-                            "scan" => {
-                                b.update_collection(vec![op.into(), id.clone()], Some(name.clone()))
-                            }
-                            _ => b.confirm_forget(&id, &label),
-                        }
-                        d.close()
-                    });
-                    actions.append(&button);
-                }
-                list.append(&actions);
-                list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        d.set_default_width(560);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let mut previous = "";
+        for line in rows.lines() {
+            let parts = line.split('\t').collect::<Vec<_>>();
+            let [id, name, label, report] = parts.as_slice() else {
+                continue;
+            };
+            if previous != *name {
+                let group = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                let title = heading(name);
+                title.set_hexpand(true);
+                group.append(&title);
+                let open = gtk::Button::with_label("Open collection");
+                let weak = Rc::downgrade(self);
+                let dialog = d.downgrade();
+                let collection = name.to_string();
+                open.connect_clicked(move |_| {
+                    if let (Some(b), Some(d)) = (weak.upgrade(), dialog.upgrade()) {
+                        b.show_gallery(&collection);
+                        d.close();
+                    }
+                });
+                group.append(&open);
+                list.append(&group);
+                previous = name;
             }
-            body.append(
-                &gtk::ScrolledWindow::builder()
-                    .child(&list)
-                    .min_content_height(240)
-                    .vexpand(true)
-                    .hscrollbar_policy(gtk::PolicyType::Never)
-                    .build(),
-            );
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            row.set_margin_top(12);
+            row.set_margin_bottom(12);
+            row.set_margin_start(12);
+            row.set_margin_end(12);
+            let folder = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            folder.append(&gtk::Image::from_icon_name("folder-symbolic"));
+            folder.append(&heading(label));
+            row.append(&folder);
+            row.append(&note(report));
+            let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            buttons.set_halign(gtk::Align::End);
+            for (text, rescan) in [("Rescan", true), ("Forget…", false)] {
+                let button = gtk::Button::with_label(text);
+                let (id, name, label) = (id.to_string(), name.to_string(), label.to_string());
+                let weak = Rc::downgrade(self);
+                let dialog = d.downgrade();
+                button.connect_clicked(move |_| {
+                    let (Some(b), Some(d)) = (weak.upgrade(), dialog.upgrade()) else {
+                        return;
+                    };
+                    if rescan {
+                        b.update_collection(vec!["scan".into(), id.clone()], Some(name.clone()))
+                    } else {
+                        b.confirm_forget(&id, &label)
+                    }
+                    d.close()
+                });
+                buttons.append(&button);
+            }
+            row.append(&buttons);
+            list.append(&gtk::Frame::builder().child(&row).build());
         }
-        actions(&d, &body, "Close", None);
+        body.append(
+            &gtk::ScrolledWindow::builder()
+                .child(&list)
+                .min_content_height(160)
+                .max_content_height(420)
+                .propagate_natural_height(true)
+                .vexpand(true)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .build(),
+        );
+        let location = note(path);
+        location.set_selectable(true);
+        location.set_margin_top(8);
+        body.append(
+            &gtk::Expander::builder()
+                .label("Local index location")
+                .child(&location)
+                .build(),
+        );
+        let add = actions(&d, &body, "Close", Some("Add folder…")).unwrap();
+        let weak = Rc::downgrade(self);
+        let dialog = d.downgrade();
+        add.connect_clicked(move |_| {
+            if let (Some(b), Some(d)) = (weak.upgrade(), dialog.upgrade()) {
+                b.add_folder();
+                d.close();
+            }
+        });
         d.present();
     }
 
@@ -284,25 +458,39 @@ impl<S: Source> Browser<S> {
             return;
         };
         let argv = std::iter::once(exe.as_os_str())
+            .chain([OsStr::new("--progress")])
             .chain(args.iter().map(OsStr::new))
             .collect::<Vec<_>>();
-        let Ok(child) = gio::Subprocess::newv(
-            &argv,
-            gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
-        ) else {
+        let Ok(child) = gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_PIPE) else {
             self.message(MISSING);
             return;
         };
+        if !self.loading.get() {
+            self.message("");
+        }
         let (progress, body) = dialog(&v.borrow().window, "Updating collection");
         progress.set_modal(false);
-        let spinner = gtk::Spinner::new();
-        spinner.start();
-        body.append(&spinner);
-        body.append(&note("Updating the local index. You can keep browsing. A stopped scan can be resumed with Rescan."));
+        let status = heading(if open.is_some() {
+            "Finding photos…"
+        } else {
+            "Removing saved entries…"
+        });
+        let bar = gtk::ProgressBar::new();
+        bar.set_visible(false);
+        body.append(&status);
+        body.append(&bar);
+        if open.is_some() {
+            body.append(&note(
+                "You can keep browsing. Use Rescan in Manage collections to resume a stopped scan.",
+            ));
+        }
         actions(&progress, &body, "Stop", None);
+        let stopped = Rc::new(Cell::new(false));
+        let requested = stopped.clone();
         let process = child.clone();
         progress.connect_close_request(move |_| {
             if process.identifier().is_some() {
+                requested.set(true);
                 process.force_exit()
             }
             glib::Propagation::Proceed
@@ -311,11 +499,36 @@ impl<S: Source> Browser<S> {
         let weak = Rc::downgrade(self);
         progress.present();
         glib::spawn_future_local(async move {
-            let result = child.communicate_utf8_future(None).await;
+            let stream = gio::DataInputStream::new(&child.stdout_pipe().unwrap());
+            let mut failure = None;
+            while let Ok(Some(line)) = stream.read_line_future(glib::Priority::DEFAULT).await {
+                let line = String::from_utf8_lossy(&line);
+                if line == "folder-added" {
+                    if let Some(b) = weak.upgrade() {
+                        b.discover_collections();
+                    }
+                } else if let Some(message) = line.strip_prefix("error\t") {
+                    failure = Some(message.chars().take(300).collect::<String>());
+                } else if let Some(counts) = line.strip_prefix("progress\t")
+                    && let Some((done, total)) = counts.split_once('\t')
+                    && let (Ok(done), Ok(total)) = (done.parse::<usize>(), total.parse::<usize>())
+                {
+                    if done >= total {
+                        status.set_text("Finishing the index…");
+                        bar.set_fraction(1.);
+                    } else {
+                        status.set_text(&format!("Indexing photos · {done} of {total}"));
+                        bar.set_fraction(done as f64 / total as f64);
+                    }
+                    bar.set_visible(true);
+                }
+            }
+            let result = child.wait_future().await;
             progress.destroy();
             let Some(b) = weak.upgrade() else { return };
+            b.discover_collections();
             match result {
-                Ok((_, _)) if child.is_successful() => {
+                Ok(()) if child.is_successful() => {
                     let unchanged = b.history.borrow().current.location == before;
                     if let Some(name) = open
                         && unchanged
@@ -329,11 +542,23 @@ impl<S: Source> Browser<S> {
                         b.message("Collection updated. Open All Photos to browse.")
                     }
                 }
-                Ok((_, err)) => b.message(
-                    err.as_deref()
-                        .map(|e| e.trim())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Update stopped. Choose Rescan in Manage collections."),
+                Ok(()) if stopped.get() => {
+                    let notice = if open.is_some() {
+                        "Scan stopped. Resume with Rescan in Manage collections."
+                    } else {
+                        "Update stopped."
+                    };
+                    if !b.loading.get() && b.source.is_gallery(&b.history.borrow().current.location)
+                    {
+                        b.navigate_with_notice(Travel::Refresh, b.snapshot(), Some(notice));
+                    } else {
+                        b.message(notice);
+                    }
+                }
+                Ok(()) => b.message(
+                    failure
+                        .as_deref()
+                        .unwrap_or("Collection update failed. Check Manage collections."),
                 ),
                 Err(e) => b.message(&e.to_string()),
             }

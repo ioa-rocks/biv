@@ -264,6 +264,7 @@ impl Session {
             };
             entries.push(Entry {
                 has_cached_preview: false,
+                source_path: None,
                 folder: matches!(id, Location::Folder(..)),
                 id,
                 name: name.into(),
@@ -311,17 +312,20 @@ impl Session {
                 // Earlier helpers didn't report whether a preview was saved.
                 _ => (other, false),
             };
+            let [relative, tags, collection, root] = other else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            let source_path = Path::new(root).join(relative).display().to_string();
             // Keep the first three metadata slots stable, even when absent.
             // Never interpret a camera name or a Vault tag as coordinates.
             let mut keywords = vec![date.to_string(), camera.to_string(), gps.to_string()];
-            keywords.extend(
-                other
-                    .iter()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string()),
-            );
+            keywords.push(collection.to_string());
+            if !tags.is_empty() {
+                keywords.push(tags.to_string());
+            }
             entries.push(Entry {
                 has_cached_preview,
+                source_path: Some(source_path.into()),
                 id: Location::Indexed(key),
                 name: file.to_string(),
                 folder: false,

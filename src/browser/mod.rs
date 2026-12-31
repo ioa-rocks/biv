@@ -107,6 +107,9 @@ struct Browser<S: Source> {
     status: gtk::Label,
     empty: gtk::Box,
     empty_label: gtk::Label,
+    empty_add: gtk::Button,
+    source_bar: gtk::Box,
+    source_label: gtk::Label,
     back: gtk::Button,
     forward: gtk::Button,
     up: gtk::Button,
@@ -186,7 +189,7 @@ impl<S: Source> Browser<S> {
         views.set_visible(S::HAS_THUMBNAILS);
         let view = |icon: &str| gtk::ToggleButton::builder().icon_name(icon).build();
         let list = view("view-list-symbolic");
-        let preview = view("sidebar-show-right-symbolic");
+        let preview = view("sidebar-show-symbolic");
         let tiles = view("view-grid-symbolic");
         preview.set_group(Some(&list));
         tiles.set_group(Some(&list));
@@ -244,6 +247,10 @@ impl<S: Source> Browser<S> {
                 q.is_empty()
                     || item.name.to_lowercase().contains(q.as_str())
                     || item
+                        .source_path
+                        .as_ref()
+                        .is_some_and(|path| path.to_lowercase().contains(q.as_str()))
+                    || item
                         .keywords
                         .iter()
                         .any(|word| word.to_lowercase().contains(q.as_str()))
@@ -267,12 +274,10 @@ impl<S: Source> Browser<S> {
             .margin_top(12)
             .margin_bottom(12)
             .build();
-        status.add_css_class("dim-label");
 
         let empty = gtk::Box::new(gtk::Orientation::Vertical, 12);
         empty.set_valign(gtk::Align::Center);
         empty.set_halign(gtk::Align::Center);
-        empty.set_can_target(false);
         empty.set_visible(false);
         let icon = gtk::Image::from_icon_name("folder-pictures-symbolic");
         icon.set_pixel_size(54);
@@ -280,25 +285,45 @@ impl<S: Source> Browser<S> {
         let empty_label = gtk::Label::new(None);
         empty_label.add_css_class("heading");
         empty_label.set_wrap(true);
+        empty_label.set_justify(gtk::Justification::Center);
         empty.append(&icon);
         empty.append(&empty_label);
+        let empty_add = gtk::Button::with_label("Set up indexing…");
+        empty_add.set_halign(gtk::Align::Center);
+        empty_add.add_css_class("suggested-action");
+        empty.append(&empty_add);
         let files = gtk::Overlay::new();
+        files.set_width_request(280);
         files.set_child(Some(&scroll));
         files.add_overlay(&empty);
         let previews = thumbnails::Previews::default();
         let split = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .start_child(&files)
-            .end_child(&previews.pane)
-            .position(300)
-            .resize_start_child(false)
-            .shrink_start_child(false)
+            .start_child(&previews.pane)
+            .end_child(&files)
+            .resize_end_child(false)
+            .shrink_end_child(false)
             .vexpand(true)
             .build();
         let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
         main.set_hexpand(true);
         main.append(&status);
         main.append(&split);
+        let source_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        source_bar.add_css_class("toolbar");
+        source_bar.set_visible(false);
+        let source_label = gtk::Label::builder()
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .hexpand(true)
+            .margin_start(8)
+            .xalign(0.)
+            .build();
+        let copy = button("edit-copy-symbolic", "Copy full path");
+        let path = source_label.clone();
+        copy.connect_clicked(move |button| button.clipboard().set_text(&path.text()));
+        source_bar.append(&source_label);
+        source_bar.append(&copy);
+        main.append(&source_bar);
         let workspace = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         workspace.append(&sidebar.scroll);
         workspace.append(&main);
@@ -328,6 +353,9 @@ impl<S: Source> Browser<S> {
             status,
             empty,
             empty_label,
+            empty_add,
+            source_bar,
+            source_label,
             back,
             forward,
             up,
@@ -347,6 +375,16 @@ impl<S: Source> Browser<S> {
         }
         b.set_layout();
         b.controls(&body, &close);
+        let weak = Rc::downgrade(&b);
+        b.selection.connect_selected_item_notify(move |selection| {
+            let Some(b) = weak.upgrade() else { return };
+            let path = selection
+                .selected_item()
+                .and_then(|item| entry::<S::Id>(&item).source_path.clone());
+            b.source_bar.set_visible(path.is_some());
+            b.source_label.set_text(path.as_deref().unwrap_or_default());
+            b.source_label.set_tooltip_text(path.as_deref());
+        });
         let weak = Rc::downgrade(&b);
         b.search_bar.connect_search_mode_enabled_notify(move |bar| {
             if !bar.is_search_mode()
@@ -483,7 +521,7 @@ impl<S: Source> Browser<S> {
             } else {
                 format!(
                     "{}\n{}",
-                    item.name,
+                    item.source_path.as_deref().unwrap_or(&item.name),
                     item.keywords
                         .iter()
                         .map(String::as_str)
@@ -533,6 +571,12 @@ impl<S: Source> Browser<S> {
     }
 
     fn controls(self: &Rc<Self>, body: &gtk::Box, close: &gtk::Button) {
+        let weak = Rc::downgrade(self);
+        self.empty_add.connect_clicked(move |_| {
+            if let Some(b) = weak.upgrade() {
+                b.add_folder();
+            }
+        });
         for (button, key) in [
             (&self.back, gdk::Key::Left),
             (&self.forward, gdk::Key::Right),
@@ -574,6 +618,17 @@ impl<S: Source> Browser<S> {
                 b.open(i);
             }
         });
+        let open_preview = gtk::GestureClick::new();
+        open_preview.set_button(gdk::BUTTON_PRIMARY);
+        let weak = Rc::downgrade(self);
+        open_preview.connect_pressed(move |_, count, _, _| {
+            if count == 2
+                && let Some(b) = weak.upgrade()
+            {
+                b.open(b.selection.selected());
+            }
+        });
+        self.previews.pane.add_controller(open_preview);
         let weak = Rc::downgrade(self);
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -692,6 +747,15 @@ impl<S: Source> Browser<S> {
     }
 
     fn navigate(self: &Rc<Self>, travel: Travel, next: Visit<S::Id>) {
+        self.navigate_with_notice(travel, next, None);
+    }
+
+    fn navigate_with_notice(
+        self: &Rc<Self>,
+        travel: Travel,
+        next: Visit<S::Id>,
+        notice: Option<&'static str>,
+    ) {
         if self.loading.replace(true) {
             return;
         }
@@ -773,6 +837,10 @@ impl<S: Source> Browser<S> {
                     b.history.borrow_mut().commit(travel, next);
                     b.map_listing();
                     b.empty_message();
+                    if let Some(notice) = notice {
+                        b.status.set_text(notice);
+                        b.status.set_visible(true);
+                    }
                 }
                 Err(error) => {
                     // Don't strand Back inside an offline bucket. Commit the
@@ -818,19 +886,18 @@ impl<S: Source> Browser<S> {
     fn empty_message(&self) {
         self.message("");
         if self.selection.n_items() == 0 {
-            self.empty_label.set_text(
-                if self.rows.n_items() == 0
-                    && self
-                        .source
-                        .is_gallery(&self.history.borrow().current.location)
-                {
-                    "No indexed photos. Open a folder and choose Add this folder…"
-                } else if self.rows.n_items() == 0 {
-                    "No folders or supported images"
-                } else {
-                    "No matches"
-                },
-            );
+            let gallery = self.rows.n_items() == 0
+                && self
+                    .source
+                    .is_gallery(&self.history.borrow().current.location);
+            self.empty_add.set_visible(gallery);
+            self.empty_label.set_text(if gallery {
+                "Add a folder to see photos here"
+            } else if self.rows.n_items() == 0 {
+                "No folders or supported images"
+            } else {
+                "No matches"
+            });
             self.empty.set_visible(true);
         }
     }
@@ -883,6 +950,7 @@ impl<S: Source> Browser<S> {
             return;
         };
         let mut paths = Vec::new();
+        let mut sources = Vec::new();
         let mut index = 0;
         // Plain text searches locate an image in the full folder. A host
         // selection is a collection in its own right.
@@ -902,11 +970,15 @@ impl<S: Source> Browser<S> {
                     index = paths.len();
                 }
                 paths.push(self.source.viewer_key(&row.id));
+                if let Some(path) = &row.source_path {
+                    sources.push(path.clone());
+                }
             }
         }
-        let result = viewer
-            .borrow_mut()
-            .open_selection(paths, index, self.reader.borrow().clone());
+        let result =
+            viewer
+                .borrow_mut()
+                .open_selection(paths, sources, index, self.reader.borrow().clone());
         match result {
             Ok(()) => self.dismiss(),
             Err(message) => self.message(&message),
@@ -922,7 +994,20 @@ impl<S: Source> Browser<S> {
             (v.leave)();
         } else if let Some(stack) = self.stack.upgrade() {
             stack.set_visible_child_name("viewer");
-            stack.visible_child().unwrap().grab_focus();
+            let page = stack.visible_child().unwrap();
+            page.grab_focus();
+            // GridView can clear focus as it finishes a double-click activation.
+            // Restore it once the pointer event has finished dispatching.
+            let page = page.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(page) = page.upgrade()
+                    && page.is_mapped()
+                    && !page.has_focus()
+                    && page.focus_child().is_none()
+                {
+                    page.grab_focus();
+                }
+            });
         }
     }
 }

@@ -135,6 +135,8 @@ pub(super) struct Sidebar<I> {
     pub toggle: gtk::ToggleButton,
     pub scroll: gtk::ScrolledWindow,
     discovered: RefCell<Option<Section<I>>>,
+    collections: RefCell<Vec<String>>,
+    collection_request: Cell<u64>,
     discovering: Cell<bool>,
     buttons: RefCell<Vec<(I, gtk::Button)>>,
     groups: RefCell<BTreeMap<&'static str, gtk::Expander>>,
@@ -159,6 +161,8 @@ impl<I: Eq> Sidebar<I> {
             toggle,
             scroll,
             discovered: Default::default(),
+            collections: Default::default(),
+            collection_request: Cell::new(0),
             discovering: Cell::new(false),
             buttons: Default::default(),
             groups: Default::default(),
@@ -228,6 +232,7 @@ impl<S: Source> Browser<S> {
     }
 
     pub(super) fn discover_places(self: &Rc<Self>) {
+        self.discover_collections();
         let Some(discover) = self.source.discover() else {
             return;
         };
@@ -246,9 +251,44 @@ impl<S: Source> Browser<S> {
         });
     }
 
+    pub(super) fn discover_collections(self: &Rc<Self>) {
+        if self.source.gallery("").is_none() {
+            return;
+        }
+        let request = self.sidebar.collection_request.get() + 1;
+        self.sidebar.collection_request.set(request);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Ok(Ok(names)) = gio::spawn_blocking(gallery::saved_names).await else {
+                return;
+            };
+            let Some(b) = weak.upgrade() else { return };
+            if request == b.sidebar.collection_request.get()
+                && *b.sidebar.collections.borrow() != names
+            {
+                b.sidebar.collections.replace(names);
+                b.refresh_places();
+            }
+        });
+    }
+
     pub(super) fn refresh_places(self: &Rc<Self>) {
-        let sections = self.source.places();
+        let mut sections = self.source.places();
         let sidebar = &self.sidebar;
+        if let Some(group) = sections
+            .iter_mut()
+            .find(|group| group.title == "Collections")
+        {
+            for name in sidebar.collections.borrow().iter() {
+                if let Some(location) = self.source.gallery(name) {
+                    group.places.push(Place {
+                        name: name.clone(),
+                        icon: "folder-pictures-symbolic",
+                        location,
+                    });
+                }
+            }
+        }
         let visible = !sections.is_empty() || self.panel.is_some();
         sidebar.toggle.set_visible(visible);
         sidebar
@@ -308,7 +348,7 @@ impl<S: Source> Browser<S> {
             if group.title == "Collections" {
                 for (text, icon, action) in [
                     (
-                        "Add this folder…",
+                        "Add folder…",
                         "list-add-symbolic",
                         Self::add_folder as fn(&Rc<Self>),
                     ),

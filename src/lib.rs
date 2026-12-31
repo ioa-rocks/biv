@@ -488,6 +488,7 @@ struct Viewer {
     collection: bool,
     leave: Rc<dyn Fn()>,
     paths: Vec<PathBuf>,
+    gallery_sources: Vec<Arc<str>>,
     index: usize,
     direction: i32,
     generation: u64,
@@ -567,7 +568,7 @@ impl Viewer {
         // Don't pan the previous image while the new selection is loading.
         self.canvas.zoom_fit();
         self.canvas.queue_draw();
-        self.metadata.set_text("");
+        self.update_metadata("");
         self.info.set_text("");
     }
 
@@ -578,6 +579,7 @@ impl Viewer {
     fn open_selection(
         &mut self,
         paths: Vec<PathBuf>,
+        gallery_sources: Vec<Arc<str>>,
         index: usize,
         reader: Option<RemoteReader>,
     ) -> Result<(), String> {
@@ -601,6 +603,7 @@ impl Viewer {
         }
         let same_image = self.paths.get(self.index) == Some(&paths[index]);
         self.paths = paths;
+        self.gallery_sources = gallery_sources;
         self.index = index;
         self.from_browser = true;
         if same_image && self.cache.contains(self.current_path()) {
@@ -960,9 +963,18 @@ impl Viewer {
         self.canvas
             .set_texture(&texture, source_width, source_height);
         self.update_info();
-        self.metadata.set_text(&frame.metadata);
+        self.update_metadata(&frame.metadata);
         if self.edit_panel.reveals_child() {
             self.update_edit_dimensions(frame);
+        }
+    }
+
+    fn update_metadata(&self, details: &str) {
+        if let Some(path) = self.gallery_sources.get(self.index) {
+            self.metadata
+                .set_text(&format!("Source\n{path}\n\n{details}"));
+        } else {
+            self.metadata.set_text(details);
         }
     }
 
@@ -1205,6 +1217,7 @@ fn build_ui(
         .yalign(0.0)
         .selectable(true)
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .margin_top(16)
         .margin_bottom(16)
         .margin_start(16)
@@ -1342,6 +1355,7 @@ fn build_ui(
         browser_dirty: Cell::new(false),
         leave,
         paths,
+        gallery_sources: Vec::new(),
         index,
         direction: 1,
         generation: 1,

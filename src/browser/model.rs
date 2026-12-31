@@ -85,6 +85,8 @@ pub(super) struct Entry<I> {
     pub folder: bool,
     pub keywords: Vec<String>,
     pub has_cached_preview: bool,
+    // Display only. Gallery reads still use the revision-qualified viewer key.
+    pub source_path: Option<std::sync::Arc<str>>,
 }
 
 pub(super) fn local_trail(location: &Path) -> Vec<(PathBuf, String)> {
@@ -134,6 +136,7 @@ pub(super) fn list_files<I: Ord>(
                 id: wrap(path),
                 keywords: Vec::new(),
                 has_cached_preview: false,
+                source_path: None,
                 folder: kind.is_dir(),
             });
         }
@@ -171,6 +174,7 @@ impl Source for Collection {
                     keywords: Vec::new(),
                     folder: false,
                     has_cached_preview: false,
+                    source_path: None,
                 })
                 .collect(),
         })

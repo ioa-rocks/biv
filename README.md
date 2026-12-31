@@ -74,7 +74,8 @@ to start in its folder with that file selected.
   Down to move to the results. Search keeps the full image order for paging.
 - Use **List**, **Preview**, or **Tiles** in the toolbar. Opening a folder
   starts in List. Entering the browser from a local image starts in Preview.
-- **P** shows a large preview beside the list. Drag the divider to resize it.
+- **P** shows a large preview to the left of the list. Drag the divider to resize it.
+  Double-click the preview to open the selected photo in the viewer.
   **T** shows thumbnail tiles. Press the same key again to return to List.
 - **Enter** from an opened image returns to the original browser selection,
   including its search and view mode, even after paging through other images.
@@ -113,21 +114,33 @@ native folder (`browse_path`) or a read-only tree (`browse_tree`).
 Build with `just gallery`. Without just, build the viewer and then run
 `cargo build --release --manifest-path index/Cargo.toml --target-dir target`.
 Keep `biv-index` beside `biv`, or set `BIV_INDEX_HELPER` to its full path.
-The viewer starts the helper only when you use Collections. Opening files
-and browsing normal folders never requests indexing or creates a database.
+The standalone browser checks an existing index for saved collection names
+in the background. Opening files and browsing normal folders never requests
+indexing or creates a database.
 
-1. Open a folder and choose **Collections → Add this folder…**. Accept
-   **Photos** or enter a name. Reuse a name to combine disjoint folders.
-   The scan includes subfolders on the same filesystem and skips hidden
-   entries and symbolic links. It reads the photos, including on mounted
-   network shares. You can keep browsing or stop a scan.
-2. Press **G** in the browser for **All Photos**. Tiles are sorted newest
+1. Choose **All Photos → Set up indexing…** or **Collections → Add folder…**.
+   Pick a photo folder or use the folder shown in the dialog. Choose whether
+   to include subfolders and enter a collection name. Reuse a name to combine
+   folders. Before your first scan, **Change…** lets you choose a parent
+   directory for the private `biv/collections.sqlite` index.
+   **Add and scan** reads photos, including on mounted network shares.
+   Local scans skip hidden entries, symbolic links and other filesystems.
+   After finding the files, BIV shows progress for photos that need processing.
+   **Stop** keeps completed entries. Resume with **Rescan** in **Manage collections…**.
+2. Select a named collection below **All Photos** in the sidebar, or press
+   **G** to browse all collections together. Names appear as soon as a folder
+   is registered, even if you stop the scan. **F5** refreshes the sidebar
+   and the saved listing. Tiles are sorted newest
    first by EXIF date, with the local modification date in UTC as a fallback.
    **L** filters by filename, relative path, collection, date, camera, GPS
    coordinates or Vault tags. Open a photo to page through the filtered
    selection. **Alt+Left** in the browser restores the previous location.
+   The bottom bar shows the selected photo’s full path and a copy button.
+   Hover over a tile or press **P** in the image viewer to see the source
+   path. Each indexed path has its own entry, even for identical photos.
 3. Use **Manage collections…** to open a named collection, rescan a folder
-   or forget it. Rescans check the inventory and process changes and pending
+   or forget it. Expand **Local index location** to see the database path.
+   Rescans reuse each folder's subfolder setting and process changes and pending
    work. **F5** reloads the saved listing. There is no background watcher.
 
 Listings and cached 320 px previews work offline. Opening an original requires
@@ -144,8 +157,10 @@ unreachable when the rescan starts, the report includes its saved coverage.
 **Privacy** — Adding a folder saves names, metadata including GPS, search
 terms and previews **unencrypted** on this device, even for sealed Vault
 photos. The default private database is `$XDG_DATA_HOME/biv/collections.sqlite`
-(usually `~/.local/share/biv/collections.sqlite`). Set `BIV_INDEX_DIR` to an
-absolute private directory (0700) to choose another location. The index is
+(usually `~/.local/share/biv/collections.sqlite`). A custom first-run location
+is remembered in `$XDG_DATA_HOME/biv/index-dir`. Existing indexes stay
+at their original location. Setting `BIV_INDEX_DIR` to an absolute private
+directory (0700) overrides the saved choice and fixes the path in setup. The index is
 never published to Fabric. Forgetting does not guarantee secure erasure.
 
 The browser uses substring filtering on the current listing. For full-text
@@ -157,7 +172,8 @@ data such as document bodies without depending on BIV or IOA.
 
 Build with `just gallery` or `just vault`. In the browser press **G** for
 All Photos, then **M** for the map. The location button also works in a
-named collection. Existing photo indexes already contain the GPS field.
+named collection. The map opens on the left with photo tiles on the right.
+Existing photo indexes already contain the GPS field.
 
 - Click a pin to narrow the thumbnails and viewer sequence to those photos.
   A numbered pin groups nearby photos. **Escape**, **Show all** or clicking
@@ -197,7 +213,7 @@ its full path. The helper uses the [vendored clients](vault/vendor/README.md)
 to read JPEG, PNG and WebP, including sealed photos with a matching local
 key. Each request identifies the bucket, object and listed revision.
 
-Use **Add this folder…** inside a bucket to include it in a collection.
+Use **Add folder…** inside a bucket to include it in a collection.
 Scanning uses only locally held originals and never requests downloads.
 Photos without locally readable bytes remain searchable by name and tags.
 Rescan once the bytes and keys are available to fill in missing previews.

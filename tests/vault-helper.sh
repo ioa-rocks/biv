@@ -24,7 +24,7 @@ while IFS="$(printf '\t')" read -r action id folder; do
         catalog)
             catalog=1
             size=$(wc -c < test/flower.jpg)
-            printf 'file\t%s/%032d/%064d\t%s\tTrip/remote.jpg\tBlossom\n' "$id" 7 8 "$size"
+            printf 'file\t%s/%032d/%064d\t%s\tremote.jpg\tBlossom\n' "$id" 7 8 "$size"
             echo end ;;
         read)
             if [ -n "$catalog" ] && [ ! -f "$state/held" ]; then

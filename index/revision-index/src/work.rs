@@ -89,6 +89,14 @@ impl Index {
         Ok(())
     }
 
+    pub fn pending_count(&self) -> Result<usize> {
+        Ok(self.db.query_row(
+            "SELECT count(*) FROM pending WHERE field=?1",
+            [self.id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Page by object so a missing input never blocks a later job.
     pub fn jobs(&self, after: &str) -> Result<Vec<Job>> {
         let mut stmt = self.db.prepare(

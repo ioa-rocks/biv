@@ -27,6 +27,75 @@ fn run(data: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn first_setup_remembers_storage_and_folder_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("profile");
+    let photos = temp.path().join("photos");
+    let storage = temp.path().join("custom storage");
+    fs::create_dir_all(photos.join("Trip")).unwrap();
+    fs::create_dir(&storage).unwrap();
+    fs::write(photos.join("top.jpg"), PHOTO).unwrap();
+    fs::write(photos.join("Trip/nested.jpg"), PHOTO).unwrap();
+    let helper = || {
+        let mut cmd = index(&base);
+        cmd.env_remove("BIV_INDEX_DIR").env("XDG_DATA_HOME", &base);
+        cmd
+    };
+    let run = |args: &[&str]| {
+        let output = helper().args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(run(&["setup"]).starts_with("1\t"));
+    assert_eq!(run(&["roots"]), "");
+    assert!(!base.exists());
+    let invalid = helper()
+        .args(["add", "Photos", "/", "--store-in"])
+        .arg(&storage)
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(!storage.join("biv/collections.sqlite").exists());
+    assert!(run(&["setup"]).starts_with("1\t"));
+    run(&[
+        "add",
+        "Photos",
+        photos.to_str().unwrap(),
+        "--folder-only",
+        "--store-in",
+        storage.to_str().unwrap(),
+    ]);
+    let path = storage.join("biv/collections.sqlite");
+    assert!(path.is_file());
+    assert_eq!(run(&["path"]).trim(), path.to_str().unwrap());
+    assert!(run(&["setup"]).starts_with("0\t"));
+    assert!(run(&["roots"]).contains("This folder only"));
+    run(&["scan", "1"]);
+    let listing = run(&["serve"]);
+    assert!(listing.contains("top.jpg"));
+    assert!(!listing.contains("nested.jpg"));
+    run(&["add", "Photos", photos.join("Trip").to_str().unwrap()]);
+    assert!(run(&["serve"]).contains("nested.jpg"));
+    assert!(!base.join("biv/collections.sqlite").exists());
+    fs::rename(&storage, temp.path().join("offline")).unwrap();
+    assert!(
+        !helper()
+            .arg("add")
+            .arg("Photos")
+            .arg(&photos)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!storage.exists());
+}
+
+#[test]
 fn local_collection_is_opt_in_incremental_and_scoped() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
@@ -40,6 +109,7 @@ fn local_collection_is_opt_in_incremental_and_scoped() {
     symlink(&other, photos.join("other")).unwrap();
     symlink(other.join("sunset.jpg"), photos.join("link.jpg")).unwrap();
     assert_eq!(run(&data, &["roots"]), "");
+    assert_eq!(run(&data, &["names"]), "");
     assert_eq!(run(&data, &["serve"]), "end\n");
     assert!(!data.exists());
     let add = |path: &Path| run(&data, &["add", "Travel", path.to_str().unwrap()]);
@@ -55,6 +125,7 @@ fn local_collection_is_opt_in_incremental_and_scoped() {
             .success()
     );
     add(&other);
+    assert_eq!(run(&data, &["names"]), "Travel\n");
     assert_eq!(run(&data, &["serve", "Travel"]).lines().count(), 3);
     assert_eq!(run(&data, &["serve", "Different"]), "end\n");
     assert_eq!(run(&data, &["search", "sunset"]).lines().count(), 2);
@@ -63,11 +134,15 @@ fn local_collection_is_opt_in_incremental_and_scoped() {
         1
     );
     run(&data, &["forget", "2"]);
+    assert_eq!(run(&data, &["names"]), "Travel\n");
     assert!(other.join("sunset.jpg").exists());
     assert_eq!(run(&data, &["search", "sunset"]).lines().count(), 1);
     fs::remove_file(photos.join("Trip/sunset.jpg")).unwrap();
     run(&data, &["scan", "1"]);
     assert_eq!(run(&data, &["search", "sunset"]), "");
+    assert_eq!(run(&data, &["names"]), "Travel\n");
+    run(&data, &["forget", "1"]);
+    assert_eq!(run(&data, &["names"]), "");
 }
 
 #[test]

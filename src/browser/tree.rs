@@ -54,6 +54,7 @@ impl Source for Tree {
             };
             entries.push(Entry {
                 has_cached_preview: false,
+                source_path: None,
                 id,
                 name,
                 keywords,

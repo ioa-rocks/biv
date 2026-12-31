@@ -292,7 +292,7 @@ impl<S: Source> Browser<S> {
     pub(super) fn map_layout(self: &Rc<Self>) {
         if !self.map_button.is_active() {
             if self.map.take().is_some() {
-                self.split.set_end_child(Some(&self.previews.pane));
+                self.split.set_start_child(Some(&self.previews.pane));
                 if self.tools.subset.take().is_some() {
                     self.filter.changed(gtk::FilterChange::Different);
                     self.empty_message();
@@ -314,7 +314,7 @@ impl<S: Source> Browser<S> {
             b.focus_grid();
             b.map_selection();
         });
-        self.split.set_end_child(Some(&panel.root));
+        self.split.set_start_child(Some(&panel.root));
         self.map.replace(Some(panel));
         self.map_listing();
     }

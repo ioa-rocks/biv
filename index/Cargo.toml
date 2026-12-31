@@ -17,6 +17,4 @@ kamadak-exif = "0.6"
 blake3 = "1"
 libc = "0.2"
 time = "0.3"
-
-[dev-dependencies]
 tempfile = "3"

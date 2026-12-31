@@ -65,13 +65,15 @@ fn split(stack: &gtk::Stack) -> gtk::Paned {
         .last_child()
         .unwrap()
         .last_child()
+        .unwrap()
+        .prev_sibling()
         .and_downcast::<gtk::Paned>()
         .unwrap()
 }
 
 fn grid_view(stack: &gtk::Stack) -> gtk::GridView {
     split(stack)
-        .start_child()
+        .end_child()
         .and_downcast::<gtk::Overlay>()
         .unwrap()
         .child()
@@ -84,7 +86,7 @@ fn grid_view(stack: &gtk::Stack) -> gtk::GridView {
 
 fn preview(stack: &gtk::Stack) -> gtk::Picture {
     split(stack)
-        .end_child()
+        .start_child()
         .unwrap()
         .first_child()
         .and_downcast::<gtk::Overlay>()
@@ -562,17 +564,35 @@ fn vault_round_trip() {
     wait_until(|| preview(&stack).paintable().is_some());
     assert!(!root.join("index").exists());
     if env::var_os("BIV_TEST_INDEX_HELPER").is_some() {
+        let dialog_named = |title: &str| {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                .find(|w| w.is_visible() && w.title().as_deref() == Some(title))
+        };
+        let setup = || {
+            wait_until(|| dialog_named("Set up photo indexing").is_some());
+            dialog_named("Set up photo indexing").unwrap()
+        };
+        find_button(&places, "All Photos").unwrap().emit_clicked();
+        wait_rows(0);
+        for action in ["Add folder…", "Manage collections…"] {
+            find_button(&places, action).unwrap().emit_clicked();
+            let dialog = setup();
+            assert!(!dialog.default_widget().unwrap().is_sensitive());
+            dialog.close();
+            window.present();
+            wait_until(|| window.is_active());
+        }
+        assert!(!root.join("index").exists());
+        key(&stack, Key::Left, alt);
+        wait_rows(3);
         // A collection is independent of the unavailable Vault.
         fs::create_dir(dir.join("Trip")).unwrap();
         fs::write(dir.join("Trip/rose.jpg"), located_photo()).unwrap();
-        find_button(&places, "Add this folder…")
-            .unwrap()
-            .emit_clicked();
-        let dialog = gtk::Window::list_toplevels()
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::Window>().ok())
-            .find(|w| w.title().as_deref() == Some("Add folder to collection"))
-            .unwrap();
+        find_button(&places, "Add folder…").unwrap().emit_clicked();
+        let dialog = setup();
+        assert!(dialog.default_widget().unwrap().is_sensitive());
         dialog
             .default_widget()
             .and_downcast::<gtk::Button>()
@@ -580,11 +600,21 @@ fn vault_round_trip() {
             .emit_clicked();
         wait_rows(4);
         wait_until(|| has_thumbnail(grid.upcast_ref()));
+        wait_until(|| {
+            find_button(&places, "Photos").is_some_and(|button| button.has_css_class("current"))
+        });
+        find_button(&places, "Manage collections…")
+            .unwrap()
+            .emit_clicked();
+        wait_until(|| dialog_named("Manage collections").is_some());
+        let manage = dialog_named("Manage collections").unwrap();
+        assert!(!GtkWindowExt::focus(&manage).is_some_and(|w| w.is::<gtk::Label>()));
+        manage.close();
         // With no window manager under Xvfb, restore focus after the dialogs.
         window.present();
         wait_until(|| window.is_active());
         key(&stack, Key::m, plain);
-        let panel = split(&stack).end_child().unwrap();
+        let panel = split(&stack).start_child().unwrap();
         let summary = panel
             .first_child()
             .unwrap()
@@ -617,6 +647,16 @@ fn vault_round_trip() {
         };
         wait_until(click_pin);
         assert_eq!(summary.text(), "1 selected");
+        let source_label = split(&stack)
+            .next_sibling()
+            .unwrap()
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(
+            source_label.text(),
+            dir.join("Trip/rose.jpg").to_str().unwrap()
+        );
         key(&stack, Key::Escape, plain);
         wait_rows(4);
         key(&stack, Key::plus, plain);
@@ -635,15 +675,44 @@ fn vault_round_trip() {
             .unwrap();
         search.set_text("a.jpg");
         wait_until(|| summary.text() == "0 on map · 1 without GPS");
+        assert_eq!(source_label.text(), dir.join("a.jpg").to_str().unwrap());
         search.set_text("Trip");
         wait_until(|| summary.text() == "1 on map");
         wait_rows(1);
         open(0);
-        wait_until(|| info.text().starts_with("rose.jpg"));
+        // GridView may clear focus after it emits activate on a double-click.
+        GtkWindowExt::set_focus(&window, gtk::Widget::NONE);
+        let viewer = stack.child_by_name("viewer").unwrap();
+        wait_until(|| viewer.has_focus() && info.text().starts_with("rose.jpg"));
+        key(&stack, Key::p, plain);
+        let panel = viewer.last_child().and_downcast::<gtk::Revealer>().unwrap();
+        assert!(panel.reveals_child());
+        key(&stack, Key::p, plain);
+        key(&stack, Key::i, plain);
+        assert!(info.is_visible());
+        key(&stack, Key::i, plain);
         key(&stack, Key::Escape, plain);
         wait_rows(1);
         key(&stack, Key::Escape, plain);
         wait_rows(4);
+        key(&stack, Key::p, plain);
+        wait_until(|| preview(&stack).paintable().is_some());
+        let selected = rows.selected();
+        let click = split(&stack)
+            .start_child()
+            .unwrap()
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .flatten()
+            .find_map(|c| c.downcast::<gtk::GestureClick>().ok())
+            .unwrap();
+        click.emit_by_name::<()>("pressed", &[&1i32, &10f64, &10f64]);
+        assert!(grid.is_mapped());
+        click.emit_by_name::<()>("pressed", &[&2i32, &10f64, &10f64]);
+        assert!(viewer.is_mapped());
+        key(&stack, Key::Escape, plain);
+        assert!(preview(&stack).is_mapped());
+        assert_eq!(rows.selected(), selected);
         key(&stack, Key::Left, alt);
         wait_rows(4);
         wait_until(|| preview(&stack).is_mapped());
@@ -669,12 +738,12 @@ fn vault_round_trip() {
                 .status
                 .success()
         );
-        assert!(report().contains("1 photos · 0 on map · 0 without GPS · 1 GPS unchecked"));
+        assert!(report().contains("1 photo · 1 GPS unchecked · 0 cached previews"));
         key(&stack, Key::F5, plain);
         wait_rows(5);
         key(&stack, Key::m, plain);
         let summary = split(&stack)
-            .end_child()
+            .start_child()
             .unwrap()
             .first_child()
             .unwrap()
@@ -682,21 +751,23 @@ fn vault_round_trip() {
             .and_downcast::<gtk::Label>()
             .unwrap();
         wait_until(|| summary.text() == "1 on map · 3 without GPS · 1 GPS unchecked");
+        assert!(find_button(&places, "Photos").is_some());
 
         fs::write(root.join("held"), []).unwrap();
         assert!(index(&["scan", "2"]).status.success());
-        assert!(report().contains("1 photos · 0 on map · 1 without GPS · 0 GPS unchecked"));
+        assert!(report().contains("1 photo · 1 without GPS · 1 cached preview"));
         fs::write(root.join("offline"), []).unwrap();
         assert!(!index(&["scan", "2"]).status.success());
         let saved = report();
         assert!(saved.contains("Previous index retained"));
-        assert!(saved.contains("Saved coverage · 1 photos · 0 on map · 1 without GPS"));
+        assert!(saved.contains("Saved coverage · 1 photo · 1 without GPS"));
         let prior_reads = reads();
         key(&stack, Key::F5, plain);
         wait_until(|| summary.text() == "1 on map · 4 without GPS");
         key(&stack, Key::l, plain);
         search.set_text("remote.jpg");
         wait_rows(1);
+        assert_eq!(source_label.text(), "Vault · Alpha/Trip/remote.jpg");
         wait_until(|| has_thumbnail(grid.upcast_ref()));
         assert_eq!(reads(), prior_reads);
         key(&stack, Key::Escape, plain);

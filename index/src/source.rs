@@ -88,7 +88,9 @@ fn local(root: &Root) -> Result<Vec<Item>> {
                 continue;
             }
             if kind.is_dir() {
-                dirs.push(path);
+                if root.recursive {
+                    dirs.push(path);
+                }
                 continue;
             }
             if !kind.is_file() || !photo::supported(&path) {
@@ -237,6 +239,9 @@ pub fn inventory(root: &Root) -> Result<(Vec<Item>, Option<Catalog>)> {
                 && rest.bytes().all(|b| b.is_ascii_hexdigit() || b == b'/'),
             "Invalid Vault entry"
         );
+        if !root.recursive && path.contains('/') {
+            continue;
+        }
         let revision = format!("{blob}/{size}/{}", blake3::hash(line.as_bytes()));
         items.push(Item {
             key: Key {
