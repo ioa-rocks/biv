@@ -175,7 +175,9 @@ data such as document bodies without depending on BIV or IOA.
 
 Build with `just gallery` or `just vault`. In the browser press **G** for
 All Photos, then **M** for the map. The location button also works in a
-named collection. The map opens on the left with photo tiles on the right.
+named collection. The map and photo tiles each start with half the available
+width. Drag the divider to fit more thumbnails on the right. Map and Preview
+remember their own divider positions for the session.
 Existing photo indexes already contain the GPS field.
 
 - Click a pin to narrow the thumbnails and viewer sequence to those photos.

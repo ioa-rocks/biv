@@ -290,9 +290,20 @@ impl Panel {
 
 impl<S: Source> Browser<S> {
     pub(super) fn map_layout(self: &Rc<Self>) {
+        let width = self.split.width();
         if !self.map_button.is_active() {
             if self.map.take().is_some() {
+                if width > 0 {
+                    self.map_fraction
+                        .set(self.split.position() as f64 / width as f64);
+                }
                 self.split.set_start_child(Some(&self.previews.pane));
+                self.split.set_resize_end_child(false);
+                let position = self
+                    .preview_list_width
+                    .get()
+                    .map_or(-1, |w| (width - w).max(0));
+                self.split.set_position(position);
                 if self.tools.subset.take().is_some() {
                     self.filter.changed(gtk::FilterChange::Different);
                     self.empty_message();
@@ -314,7 +325,17 @@ impl<S: Source> Browser<S> {
             b.focus_grid();
             b.map_selection();
         });
+        // Preview keeps a narrow file list. Map and Tiles share the space
+        // equally until the user drags their divider.
+        self.preview_list_width.set(
+            self.split
+                .is_position_set()
+                .then(|| width - self.split.position()),
+        );
         self.split.set_start_child(Some(&panel.root));
+        self.split.set_resize_end_child(true);
+        self.split
+            .set_position((width as f64 * self.map_fraction.get()).round() as i32);
         self.map.replace(Some(panel));
         self.map_listing();
     }

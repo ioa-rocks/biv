@@ -118,6 +118,8 @@ struct Browser<S: Source> {
     preview: gtk::ToggleButton,
     tiles: gtk::ToggleButton,
     split: gtk::Paned,
+    preview_list_width: Cell<Option<i32>>,
+    map_fraction: Cell<f64>,
     map_button: gtk::ToggleButton,
     map: RefCell<Option<Rc<map::Panel>>>,
     previews: thumbnails::Previews<S::Id>,
@@ -364,6 +366,8 @@ impl<S: Source> Browser<S> {
             preview,
             tiles,
             split,
+            preview_list_width: Cell::new(None),
+            map_fraction: Cell::new(0.5),
             map_button,
             map: Default::default(),
             previews,
@@ -488,9 +492,15 @@ impl<S: Source> Browser<S> {
             let label = gtk::Label::builder()
                 .xalign(if tiles { 0.5 } else { 0. })
                 .hexpand(true)
+                // Let the thumbnail set the column width. The caption still
+                // expands into the full width allocated to the tile.
+                .max_width_chars(if tiles { 1 } else { -1 })
                 .single_line_mode(true)
                 .ellipsize(gtk::pango::EllipsizeMode::Middle)
                 .build();
+            if tiles {
+                label.set_justify(gtk::Justification::Center);
+            }
             cell.append(&icon);
             cell.append(&label);
             row.set_child(Some(&cell));
@@ -509,7 +519,8 @@ impl<S: Source> Browser<S> {
                 && let Some(date) = item.keywords.first().filter(|d| !d.is_empty())
             {
                 label.set_single_line_mode(false);
-                label.set_lines(2);
+                // Pango counts lines per paragraph (filename and date).
+                label.set_lines(1);
                 label.set_text(&format!("{}\n{date}", item.name));
             } else {
                 label.set_single_line_mode(true);

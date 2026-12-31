@@ -447,12 +447,14 @@ fn vault_round_trip() {
     let root = std::path::PathBuf::from(root);
     let dir = root.join("local");
     fs::create_dir(&dir).unwrap();
-    for file in ["a.jpg", "b.jpg", "c.jpg"] {
+    // A single unbroken filename must not widen every tile in the gallery.
+    let long_name = format!("{}.jpg", "b".repeat(180));
+    for file in ["a.jpg", &long_name, "c.jpg"] {
         fs::copy("test/flower.jpg", dir.join(file)).unwrap();
     }
     gtk::init().unwrap();
     let window = gtk::ApplicationWindow::builder()
-        .default_width(900)
+        .default_width(1200)
         .default_height(600)
         .build();
     open_path(&window, &dir).unwrap();
@@ -600,6 +602,24 @@ fn vault_round_trip() {
             .emit_clicked();
         wait_rows(4);
         wait_until(|| has_thumbnail(grid.upcast_ref()));
+        let multiple_columns = || {
+            // GTK can recycle children in a different order from the model.
+            // Look for an allocated tile beyond the first column.
+            let mut child = grid.first_child();
+            while let Some(tile) = child {
+                if tile.is_mapped()
+                    && tile.width() >= 180
+                    && tile
+                        .compute_bounds(&grid)
+                        .is_some_and(|bounds| bounds.x() >= 180.)
+                {
+                    return true;
+                }
+                child = tile.next_sibling();
+            }
+            false
+        };
+        wait_until(multiple_columns);
         wait_until(|| {
             find_button(&places, "Photos").is_some_and(|button| button.has_css_class("current"))
         });
@@ -628,6 +648,11 @@ fn vault_round_trip() {
             .and_downcast::<gtk::DrawingArea>()
             .unwrap();
         wait_until(|| canvas.width() > 0 && summary.text() == "1 on map · 3 without GPS");
+        wait_until(multiple_columns);
+        split(&stack).set_position(split(&stack).width() - 300);
+        wait_until(|| grid.width() < 310 && !multiple_columns());
+        split(&stack).set_position(350);
+        wait_until(multiple_columns);
         let drag = canvas
             .observe_controllers()
             .iter::<glib::Object>()
@@ -697,6 +722,7 @@ fn vault_round_trip() {
         wait_rows(4);
         key(&stack, Key::p, plain);
         wait_until(|| preview(&stack).paintable().is_some());
+        wait_until(|| grid.width() < 310);
         let selected = rows.selected();
         let click = split(&stack)
             .start_child()
@@ -751,6 +777,7 @@ fn vault_round_trip() {
             .and_downcast::<gtk::Label>()
             .unwrap();
         wait_until(|| summary.text() == "1 on map · 3 without GPS · 1 GPS unchecked");
+        wait_until(|| (split(&stack).position() - 350).abs() < 2);
         assert!(find_button(&places, "Photos").is_some());
 
         fs::write(root.join("held"), []).unwrap();
